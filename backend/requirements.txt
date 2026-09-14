@@ -1,0 +1,52 @@
+# Orchestration
+langchain==1.4.0
+langgraph==1.2.11
+
+# LLM (reasoning + generation) + embeddings
+langchain-google-genai==4.4.0
+
+# Web search
+langchain-tavily==0.2.18
+
+# Keyword extraction
+yake==0.7.3
+
+# Result ranking
+rank-bm25==0.2.2
+
+# Vector store
+langchain-chroma==1.1.0
+chromadb==1.5.9
+
+# Chat history persistence (LangGraph checkpointers)
+langgraph-checkpoint-postgres==3.1.2
+langgraph-checkpoint-sqlite==3.1.1
+
+# Application data (sessions/messages/citations)
+sqlalchemy==2.0.52
+
+# Caching / rate limiting
+redis==8.1.0
+
+# Backend API
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+
+# Config & secrets
+pydantic-settings==2.15.0
+python-dotenv==1.2.3
+
+# Retries/backoff
+tenacity==9.1.4
+
+# Observability
+langsmith==0.12.4
+
+# Frontend (demo)
+streamlit==1.63.0
+
+# Testing
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-mock==3.15.1
+httpx==0.28.1
