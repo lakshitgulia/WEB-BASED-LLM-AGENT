@@ -1,6 +1,6 @@
 # Web-Grounded RAG Assistant
 
-A conversational, web-search-grounded RAG service. See [DPR_internship.docx](DPR_internship.docx)
+A conversational, web-search-grounded RAG service. See [DPR.md](DPR.md)
 for the full architecture, tech stack, and design rationale.
 
 **Status:** Phase 1 (Foundations) complete — project scaffold, config, external API
@@ -60,6 +60,6 @@ pytest
 
 ## Project structure
 
-See `DPR_internship.docx` §14 for the full target structure. `graph/`, `services/`,
+See `DPR.md` §14 for the full target structure. `graph/`, `services/`,
 `memory/`, and `core/` currently contain stub modules — they are implemented in
 later phases (see §15 Development Roadmap).

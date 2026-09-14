@@ -1,0 +1,56 @@
+from app.schemas import AnswerWithCitations, Citation
+from app.services.embedding_service import RetrievedChunk
+from app.services.llm_service import format_sources, generate_answer
+
+
+class FakeStructuredLLM:
+    def __init__(self, response):
+        self._response = response
+        self.received_prompts = []
+
+    def invoke(self, prompt):
+        self.received_prompts.append(prompt)
+        return self._response
+
+
+def test_format_sources_numbers_chunks_with_url_and_title():
+    chunks = [
+        RetrievedChunk(text="chunk one text", url="https://a.example", title="A"),
+        RetrievedChunk(text="chunk two text", url="https://b.example", title="B"),
+    ]
+
+    formatted = format_sources(chunks)
+
+    assert "[1] (url: https://a.example, title: A)\nchunk one text" in formatted
+    assert "[2] (url: https://b.example, title: B)\nchunk two text" in formatted
+
+
+def test_generate_answer_passes_question_and_sources_into_the_prompt():
+    chunks = [RetrievedChunk(text="Paris is the capital of France.", url="https://geo.example", title="Geo")]
+    fake_response = AnswerWithCitations(
+        answer="Paris is the capital of France [1].",
+        citations=[Citation(index=1, url="https://geo.example", title="Geo")],
+    )
+    llm = FakeStructuredLLM(fake_response)
+
+    result = generate_answer("What is the capital of France?", chunks, llm=llm)
+
+    assert result is fake_response
+    assert len(llm.received_prompts) == 1
+    prompt = llm.received_prompts[0]
+    assert "What is the capital of France?" in prompt
+    assert "Paris is the capital of France." in prompt
+    assert "https://geo.example" in prompt
+
+
+def test_generate_answer_returns_the_exact_structured_schema_fields():
+    chunks = [RetrievedChunk(text="text", url="https://x.example", title="X")]
+    fake_response = AnswerWithCitations(answer="answer [1]", citations=[Citation(index=1, url="https://x.example", title="X")])
+    llm = FakeStructuredLLM(fake_response)
+
+    result = generate_answer("question", chunks, llm=llm)
+
+    assert set(AnswerWithCitations.model_fields.keys()) == {"answer", "citations"}
+    assert set(Citation.model_fields.keys()) == {"index", "url", "title"}
+    assert result.answer == "answer [1]"
+    assert result.citations[0].index == 1

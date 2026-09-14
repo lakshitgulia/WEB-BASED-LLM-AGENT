@@ -14,6 +14,9 @@ yake==0.7.3
 # Result ranking
 rank-bm25==0.2.2
 
+# Text splitting (separate package as of langchain 1.x)
+langchain-text-splitters==1.1.2
+
 # Vector store
 langchain-chroma==1.1.0
 chromadb==1.5.9

@@ -23,6 +23,9 @@ ENV/
 *.sqlite
 *.sqlite3
 
+# Redis local dump
+dump.rdb
+
 # Vector store data
 chroma/
 chroma_data/
