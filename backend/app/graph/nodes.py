@@ -28,8 +28,9 @@ def web_search_node(state: GraphState) -> dict:
 
 
 def rank_filter_node(state: GraphState) -> dict:
+    ranked = [rr.result for rr in ranking_service.rank(state["raw_results"], state["keywords"])]
     filtered = ranking_service.rank_and_filter(state["raw_results"], state["keywords"])
-    return {"filtered_results": filtered}
+    return {"ranked_results": ranked, "filtered_results": filtered}
 
 
 def chunk_embed_retrieve_node(state: GraphState) -> dict:
@@ -44,7 +45,7 @@ def chunk_embed_retrieve_node(state: GraphState) -> dict:
 
 
 def generate_node(state: GraphState) -> dict:
-    result = llm_service.generate_answer(state["standalone_query"], state["retrieved_chunks"])
+    result = llm_service.generate_answer(state["standalone_query"], state["retrieved_chunks"], keywords=state["keywords"])
     return {"answer": result.answer, "citations": result.citations}
 
 
@@ -118,8 +119,19 @@ def persist_turn_node(state: GraphState) -> dict:
         snippet = matching_chunk.text[:200] if matching_chunk else None
         citations_payload.append({"url": citation.url, "title": citation.title, "snippet": snippet})
 
+    sources_consulted_payload = [
+        {"rank": rank, "url": result.url, "title": result.title}
+        for rank, result in enumerate(state["ranked_results"], start=1)
+    ]
+
     chat_log.append_message(session_id, role="user", content=state["prompt"])
-    chat_log.append_message(session_id, role="assistant", content=state["answer"], citations=citations_payload)
+    chat_log.append_message(
+        session_id,
+        role="assistant",
+        content=state["answer"],
+        citations=citations_payload,
+        sources_consulted=sources_consulted_payload,
+    )
 
     return {
         "chat_history": [

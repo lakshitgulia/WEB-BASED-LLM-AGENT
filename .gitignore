@@ -40,6 +40,11 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+.claude/
 
-# Streamlit
-.streamlit/
+# Node / frontend (dist/ already covered by the Python build/dist rule above)
+node_modules/
+frontend/.stitch-reference/
+
+# mcp
+.mcp.json

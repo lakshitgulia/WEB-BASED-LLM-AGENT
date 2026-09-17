@@ -1,15 +1,23 @@
 # Web-Grounded RAG Assistant
 
-A conversational, web-search-grounded RAG service. See [DPR.md](DPR.md)
-for the full architecture, tech stack, and design rationale.
+A conversational, web-search-grounded RAG service with a custom React frontend. See
+[DPR.md](DPR.md) for the full architecture, tech stack, and design rationale —
+**§15 "Development Roadmap & Current Status" is the section to check for what
+phase the project is actually in.**
 
-**Status:** Phase 1 (Foundations) complete — project scaffold, config, external API
-connectivity smoke tests, and LangSmith tracing wiring. The retrieval pipeline, chat
-memory, and UI are not yet implemented.
+**Status:** Phase 7 (production hardening) — backend pipeline, conversational
+memory, concurrency/rate-limiting, and the full 6-screen frontend (designed in
+Google Stitch, built in React) are all implemented. See DPR.md §15 for exactly
+what's open.
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.13+
+- Node.js 20+
+- Redis (for caching + rate limiting) — `brew install redis && redis-server`,
+  or let Docker Compose run it (see below)
+- (Optional, for live search/generation) a Google AI Studio API key and a
+  Tavily API key
 
 ## Setup
 
@@ -23,20 +31,35 @@ pip install -r requirements.txt
 cp ../.env.example ../.env
 ```
 
-Edit `.env` (in the repo root) and fill in `GOOGLE_API_KEY` / `TAVILY_API_KEY` /
-`LANGCHAIN_API_KEY` if you want to exercise live external API calls. All variables
-are optional for local development — the app boots and the test suite passes with
-none of them set.
-
-## Running the dev server
-
-From `backend/`, with the virtualenv active:
+Edit `.env` **(in the repo root — not `backend/.env`)** and fill in
+`GOOGLE_API_KEY` / `TAVILY_API_KEY` / `LANGCHAIN_API_KEY` if you want to
+exercise live external API calls. All variables are optional for local
+development — the app boots and the test suite passes with none of them set.
+`app/config.py` resolves `.env` relative to the repo root regardless of which
+directory you run commands from.
 
 ```bash
+cd ../frontend
+npm install
+```
+
+## Running the app locally (without Docker)
+
+Two processes, in separate terminals:
+
+```bash
+# Terminal 1 — backend, from backend/ with the virtualenv active
 uvicorn app.main:app --reload
 ```
 
-Then check the health endpoint:
+```bash
+# Terminal 2 — frontend dev server, from frontend/
+npm run dev
+```
+
+Open `http://localhost:5173`. The Vite dev server proxies `/api/*` to the
+backend on port 8000 (see `frontend/vite.config.js`), so the frontend never
+needs CORS configuration in dev.
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -44,6 +67,30 @@ curl http://127.0.0.1:8000/health
 ```
 
 Interactive API docs are auto-generated at `http://127.0.0.1:8000/docs`.
+
+## Running the whole stack with Docker Compose
+
+```bash
+docker-compose up --build
+```
+
+Starts Redis, the backend, and the frontend (served behind nginx, which also
+reverse-proxies `/api/*` to the backend — see `frontend/nginx.conf`). Visit
+`http://localhost:8080` for the app, `http://localhost:8000/docs` for the raw
+API. Chat history and the LangGraph checkpointer persist in a named Docker
+volume (`backend_data`), so they survive `docker-compose restart`.
+
+## API endpoints
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/chat` | `POST` | Single prompt, non-streaming — `{answer, citations, sources_consulted, session_id}` |
+| `/chat/stream` | `POST` | Same, as Server-Sent Events — `status` events as the pipeline actually progresses, then a final `done` event |
+| `/chat/batch` | `POST` | Multiple prompts, run concurrently |
+| `/sessions` | `GET` | List all sessions (id, title, last-updated) |
+| `/sessions/{id}/history` | `GET` | Full message history for one session |
+| `/sessions/{id}` | `DELETE` | Delete a session |
+| `/health` | `GET` | Liveness check |
 
 ## Running tests
 
@@ -53,13 +100,29 @@ From `backend/`, with the virtualenv active:
 pytest
 ```
 
-- `tests/test_health.py` always runs (no external dependencies).
-- `tests/test_connectivity.py` checks LangSmith config wiring unconditionally, and
-  skips the live Gemini/Tavily calls automatically if `GOOGLE_API_KEY` /
-  `TAVILY_API_KEY` are not set in the environment.
+The whole suite (mocked Tavily/Gemini — no live keys or network needed)
+should pass. `-m live` tests are excluded by default (`pytest.ini`) and only
+run with real keys set:
+
+```bash
+pytest -m live
+```
+
+## Running the answer-quality evaluation harness
+
+Makes real Tavily + Gemini calls — needs real API keys in `.env`, and takes
+several minutes (deliberately rate-limited to the same quota the app itself
+respects). See DPR.md §16 for the scoring methodology and target.
+
+```bash
+cd backend
+python -m eval.run_eval
+```
+
+Prints a live per-prompt progress log and an aggregate score, and writes full
+per-prompt detail to `eval/results_<timestamp>.json`.
 
 ## Project structure
 
-See `DPR.md` §14 for the full target structure. `graph/`, `services/`,
-`memory/`, and `core/` currently contain stub modules — they are implemented in
-later phases (see §15 Development Roadmap).
+See `DPR.md` §14 for the current, accurate structure (backend services,
+frontend components, eval harness, Docker files).

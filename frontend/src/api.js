@@ -1,0 +1,89 @@
+// Thin wrapper around the actual backend surface (backend/app/main.py).
+// Deliberately does NOT wrap POST /chat/batch: no approved Stitch screen
+// has any UI for sending multiple prompts at once (the input bar sends
+// one message at a time), so there is no caller for it on this frontend.
+// See DPR.md "Frontend pivot" note for the reasoning.
+
+const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
+
+async function request(path, options) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!res.ok) {
+    throw new Error(`${options?.method ?? "GET"} ${path} failed: ${res.status}`);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+/** GET /sessions — SessionOut[] */
+export function listSessions() {
+  return request("/sessions");
+}
+
+/** GET /sessions/{id}/history — MessageOut[] */
+export function getSessionHistory(sessionId) {
+  return request(`/sessions/${sessionId}/history`);
+}
+
+/** DELETE /sessions/{id} */
+export function deleteSession(sessionId) {
+  return request(`/sessions/${sessionId}`, { method: "DELETE" });
+}
+
+/**
+ * POST /chat/stream — real Server-Sent Events, not a timed simulation
+ * (backend/app/core/streaming.py). `fetch` + manual SSE parsing is used
+ * instead of `EventSource` because EventSource can't send a POST body,
+ * and the message text has to go in the body, not a query string.
+ *
+ * Calls `onStatus(text)` for each real pipeline-stage event, resolves with
+ * the final `{answer, citations, sources_consulted, session_id}` on the
+ * `done` event, and throws on an `error` event, a non-OK response, or
+ * `signal` abort (AbortError, same as before — callers distinguish a
+ * user-initiated stop from a real failure by err.name).
+ */
+export async function streamChat(message, sessionId, { signal, onStatus } = {}) {
+  const res = await fetch(`${API_BASE}/chat/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, session_id: sessionId ?? null }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`POST /chat/stream failed: ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+      const rawEvent = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+
+      const eventLine = rawEvent.split("\n").find((line) => line.startsWith("event: "));
+      const dataLine = rawEvent.split("\n").find((line) => line.startsWith("data: "));
+      if (!eventLine || !dataLine) continue;
+
+      const eventType = eventLine.slice("event: ".length);
+      const data = JSON.parse(dataLine.slice("data: ".length));
+
+      if (eventType === "status") {
+        onStatus?.(data.status);
+      } else if (eventType === "error") {
+        throw new Error(data.message);
+      } else if (eventType === "done") {
+        return data;
+      }
+    }
+  }
+  throw new Error("Stream ended without a final result");
+}

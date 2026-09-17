@@ -67,6 +67,30 @@ def test_append_message_and_get_history_round_trip_with_citations():
     assert history[1]["citations"][0]["snippet"] == "Qubits are..."
 
 
+def test_append_message_and_get_history_round_trip_with_sources_consulted():
+    factory = _isolated_session_factory()
+    session_id = chat_log.ensure_session(session_factory=factory)
+
+    chat_log.append_message(
+        session_id,
+        role="assistant",
+        content="Quantum computing uses qubits [1].",
+        citations=[{"url": "https://example.com/qc", "title": "QC Basics"}],
+        sources_consulted=[
+            {"rank": 1, "url": "https://example.com/qc", "title": "QC Basics"},
+            {"rank": 2, "url": "https://example.com/other", "title": "Not cited but consulted"},
+        ],
+        session_factory=factory,
+    )
+
+    history = chat_log.get_history(session_id, session_factory=factory)
+
+    assert len(history[0]["sources_consulted"]) == 2
+    # Returned in rank order regardless of insertion order.
+    assert [s["rank"] for s in history[0]["sources_consulted"]] == [1, 2]
+    assert history[0]["sources_consulted"][1]["title"] == "Not cited but consulted"
+
+
 def test_get_history_is_ordered_by_time():
     factory = _isolated_session_factory()
     session_id = chat_log.ensure_session(session_factory=factory)
@@ -116,3 +140,66 @@ def test_delete_session_removes_session_and_cascades_to_messages_and_citations()
 def test_delete_session_is_a_noop_for_an_unknown_id():
     factory = _isolated_session_factory()
     chat_log.delete_session("does-not-exist", session_factory=factory)  # must not raise
+
+
+def test_delete_session_if_empty_removes_a_messageless_session():
+    factory = _isolated_session_factory()
+    session_id = chat_log.ensure_session(session_factory=factory)
+
+    deleted = chat_log.delete_session_if_empty(session_id, session_factory=factory)
+
+    assert deleted is True
+    with factory() as db:
+        assert db.get(chat_log.Session, session_id) is None
+
+
+def test_delete_session_if_empty_leaves_a_session_with_messages_alone():
+    factory = _isolated_session_factory()
+    session_id = chat_log.ensure_session(session_factory=factory)
+    chat_log.append_message(session_id, role="user", content="hi", session_factory=factory)
+
+    deleted = chat_log.delete_session_if_empty(session_id, session_factory=factory)
+
+    assert deleted is False
+    with factory() as db:
+        assert db.get(chat_log.Session, session_id) is not None
+
+
+def test_delete_session_if_empty_is_a_noop_for_an_unknown_id():
+    factory = _isolated_session_factory()
+    assert chat_log.delete_session_if_empty("does-not-exist", session_factory=factory) is False
+
+
+def test_list_sessions_returns_title_and_last_updated_newest_first():
+    factory = _isolated_session_factory()
+    older = chat_log.ensure_session(title="Older chat", session_factory=factory)
+    chat_log.append_message(older, role="user", content="first", session_factory=factory)
+
+    newer = chat_log.ensure_session(title="Newer chat", session_factory=factory)
+    chat_log.append_message(newer, role="user", content="first", session_factory=factory)
+
+    sessions = chat_log.list_sessions(session_factory=factory)
+
+    assert [s["session_id"] for s in sessions] == [newer, older]
+    assert sessions[0]["title"] == "Newer chat"
+
+
+def test_list_sessions_defaults_title_when_none_was_set():
+    factory = _isolated_session_factory()
+    session_id = chat_log.ensure_session(session_factory=factory)
+
+    sessions = chat_log.list_sessions(session_factory=factory)
+
+    assert sessions[0]["session_id"] == session_id
+    assert sessions[0]["title"] == "New chat"
+
+
+def test_list_sessions_filters_by_user_id():
+    factory = _isolated_session_factory()
+    chat_log.ensure_session(user_id="alex", title="Alex's chat", session_factory=factory)
+    chat_log.ensure_session(user_id="sam", title="Sam's chat", session_factory=factory)
+
+    sessions = chat_log.list_sessions(user_id="alex", session_factory=factory)
+
+    assert len(sessions) == 1
+    assert sessions[0]["title"] == "Alex's chat"

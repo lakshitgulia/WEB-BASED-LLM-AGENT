@@ -2,6 +2,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.schemas import Citation
+from app.services.search_service import SearchResult
 
 client = TestClient(app)
 
@@ -13,6 +14,7 @@ def test_chat_creates_a_new_session_and_returns_it(mocker):
         return_value={
             "answer": "Paris is the capital of France [1].",
             "citations": [Citation(index=1, url="https://geo.example", title="Geo")],
+            "ranked_results": [SearchResult(title="Geo", url="https://geo.example", content="...")],
         },
     )
 
@@ -22,6 +24,7 @@ def test_chat_creates_a_new_session_and_returns_it(mocker):
     body = response.json()
     assert body["answer"] == "Paris is the capital of France [1]."
     assert body["citations"] == [{"index": 1, "url": "https://geo.example", "title": "Geo"}]
+    assert body["sources_consulted"] == [{"rank": 1, "url": "https://geo.example", "title": "Geo"}]
     assert body["session_id"] == "new-session-id"
 
 
@@ -29,14 +32,14 @@ def test_chat_continues_an_existing_session(mocker):
     ensure_session = mocker.patch("app.memory.chat_log.ensure_session", return_value="existing-session-id")
     run_mock = mocker.patch(
         "app.core.concurrency.run",
-        return_value={"answer": "Follow-up answer.", "citations": []},
+        return_value={"answer": "Follow-up answer.", "citations": [], "ranked_results": []},
     )
 
     response = client.post("/chat", json={"message": "and what about its population?", "session_id": "existing-session-id"})
 
     assert response.status_code == 200
     assert response.json()["session_id"] == "existing-session-id"
-    ensure_session.assert_called_once_with("existing-session-id")
+    ensure_session.assert_called_once_with("existing-session-id", title=None)
     run_mock.assert_called_once()
     assert run_mock.call_args.kwargs["session_id"] == "existing-session-id"
 
@@ -58,6 +61,7 @@ def test_get_session_history_returns_messages_and_citations(mocker):
                 "content": "hi",
                 "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
                 "citations": [],
+                "sources_consulted": [],
             },
             {
                 "message_id": "m2",
@@ -65,6 +69,9 @@ def test_get_session_history_returns_messages_and_citations(mocker):
                 "content": "hello [1]",
                 "created_at": datetime(2026, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
                 "citations": [{"citation_id": "c1", "url": "https://example.com", "title": "Example", "snippet": None}],
+                "sources_consulted": [
+                    {"consulted_source_id": "s1", "rank": 1, "url": "https://example.com", "title": "Example"}
+                ],
             },
         ],
     )

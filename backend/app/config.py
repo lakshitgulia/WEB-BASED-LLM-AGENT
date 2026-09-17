@@ -1,11 +1,30 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# The real .env lives at the repo root (README.md: `cp ../.env.example
+# ../.env`), one level above backend/. A bare "env_file=.env" resolves
+# relative to the process's CWD, not this file's location — so it silently
+# found nothing (and every live key came back None) whenever the backend
+# was started the documented way (`cd backend && uvicorn app.main:app`),
+# since CWD is backend/, not the repo root, and there's no backend/.env.
+# This was never caught earlier because nothing exercised live keys before
+# this round. Resolving relative to this file, not CWD, fixes it for every
+# entrypoint (uvicorn, pytest, the eval harness, Docker) without requiring
+# a specific working directory. A literal ".env" is kept as a fallback so
+# a CWD-local .env (e.g. a differently laid-out Docker image) still wins
+# if one happens to exist there.
+_REPO_ROOT_ENV = Path(__file__).resolve().parent.parent.parent / ".env"
+# Order matters: pydantic-settings applies later files as overrides on top
+# of earlier ones, so the repo-root file is the base and a CWD-local .env
+# (if one exists too, e.g. a Docker image with its own) wins on conflicts.
+_ENV_FILE = (str(_REPO_ROOT_ENV), ".env")
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=_ENV_FILE, env_file_encoding="utf-8", extra="ignore")
 
     # External API keys — optional at startup; required only when the
     # corresponding service is actually called.

@@ -42,6 +42,9 @@ class Message(Base):
 
     session: Mapped["Session"] = relationship(back_populates="messages")
     citations: Mapped[list["CitationRecord"]] = relationship(back_populates="message", cascade="all, delete-orphan")
+    sources_consulted: Mapped[list["ConsultedSourceRecord"]] = relationship(
+        back_populates="message", cascade="all, delete-orphan"
+    )
 
 
 class CitationRecord(Base):
@@ -60,6 +63,24 @@ class CitationRecord(Base):
     snippet: Mapped[str | None] = mapped_column(default=None)
 
     message: Mapped["Message"] = relationship(back_populates="citations")
+
+
+class ConsultedSourceRecord(Base):
+    """The full ranked top-10 search results for an assistant message (DPR
+    §9) — a superset of its citations. Persisted (not just returned live)
+    so reopening a past session still shows what was actually searched,
+    not just what got cited.
+    """
+
+    __tablename__ = "consulted_sources"
+
+    consulted_source_id: Mapped[str] = mapped_column(primary_key=True, default=lambda: uuid.uuid4().hex)
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.message_id"))
+    rank: Mapped[int] = mapped_column()
+    url: Mapped[str] = mapped_column()
+    title: Mapped[str] = mapped_column()
+
+    message: Mapped["Message"] = relationship(back_populates="sources_consulted")
 
 
 @lru_cache
@@ -102,6 +123,7 @@ def append_message(
     role: str,
     content: str,
     citations: list[dict] | None = None,
+    sources_consulted: list[dict] | None = None,
     session_factory=None,
 ) -> str:
     factory = session_factory or get_session_factory()
@@ -118,8 +140,48 @@ def append_message(
                     snippet=citation.get("snippet"),
                 )
             )
+        for source in sources_consulted or []:
+            db.add(
+                ConsultedSourceRecord(
+                    message_id=message.message_id,
+                    rank=source["rank"],
+                    url=source["url"],
+                    title=source["title"],
+                )
+            )
         db.commit()
         return message.message_id
+
+
+def list_sessions(user_id: str | None = None, session_factory=None) -> list[dict]:
+    """List sessions (id, title, last-updated), newest-active first — DPR §9
+    `GET /sessions`. "Last-updated" is the latest message's timestamp when
+    the session has messages, falling back to creation time for a session
+    with none yet (e.g. one orphaned momentarily mid-request, before
+    delete_session_if_empty would clean it up on failure).
+    """
+    factory = session_factory or get_session_factory()
+    with factory() as db:
+        query = db.query(Session)
+        if user_id is not None:
+            query = query.filter(Session.user_id == user_id)
+        sessions = query.all()
+
+        def last_updated(session: Session) -> datetime:
+            if session.messages:
+                return max(m.created_at for m in session.messages)
+            return session.created_at
+
+        rows = [
+            {
+                "session_id": session.session_id,
+                "title": session.title or "New chat",
+                "updated_at": last_updated(session),
+            }
+            for session in sessions
+        ]
+        rows.sort(key=lambda r: r["updated_at"], reverse=True)
+        return rows
 
 
 def get_history(session_id: str, session_factory=None) -> list[dict]:
@@ -146,6 +208,15 @@ def get_history(session_id: str, session_factory=None) -> list[dict]:
                     }
                     for citation in message.citations
                 ],
+                "sources_consulted": [
+                    {
+                        "consulted_source_id": source.consulted_source_id,
+                        "rank": source.rank,
+                        "url": source.url,
+                        "title": source.title,
+                    }
+                    for source in sorted(message.sources_consulted, key=lambda s: s.rank)
+                ],
             }
             for message in messages
         ]
@@ -158,3 +229,21 @@ def delete_session(session_id: str, session_factory=None) -> None:
         if row is not None:
             db.delete(row)  # cascades to messages and citations
             db.commit()
+
+
+def delete_session_if_empty(session_id: str, session_factory=None) -> bool:
+    """Roll back a just-created session row that never got a message —
+    e.g. `ensure_session` created it, then the graph run raised before
+    `persist_turn_node` could append anything. Only deletes when the
+    session truly has zero messages, so it's safe to call even if some
+    unrelated concurrent turn on the same id is mid-flight. Returns
+    whether a row was actually deleted.
+    """
+    factory = session_factory or get_session_factory()
+    with factory() as db:
+        row = db.get(Session, session_id)
+        if row is not None and len(row.messages) == 0:
+            db.delete(row)
+            db.commit()
+            return True
+        return False

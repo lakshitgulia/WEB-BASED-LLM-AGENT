@@ -4,18 +4,42 @@ import uuid
 from app.config import get_settings
 from app.graph.pipeline import run
 from app.memory import chat_log
-from app.schemas import ChatRequest, ChatResponse
+from app.schemas import ChatRequest, ChatResponse, SourceConsulted
 
 
 async def run_chat_turn(request: ChatRequest) -> ChatResponse:
     """Run one full graph turn end to end — the single unit of work shared
     by both POST /chat and POST /chat/batch, so there's exactly one place
     that resolves a session_id and invokes the graph.
+
+    If the session was newly created for this call and the graph then
+    fails, the just-created (empty, message-less) session row is rolled
+    back rather than left orphaned in the database — see
+    chat_log.delete_session_if_empty.
     """
-    session_id = chat_log.ensure_session(request.session_id)
+    is_new_session = request.session_id is None
+    # Title is set once, at creation, from the first message — matches the
+    # "short auto-generated title" the sidebar has always shown; capped so
+    # a long first message doesn't blow out the session list's row width.
+    title = request.message[:60] if is_new_session else None
+    session_id = chat_log.ensure_session(request.session_id, title=title)
     turn_id = uuid.uuid4().hex
-    result = await run(request.message, session_id=session_id, turn_id=turn_id)
-    return ChatResponse(answer=result["answer"], citations=result["citations"], session_id=session_id)
+    try:
+        result = await run(request.message, session_id=session_id, turn_id=turn_id)
+    except Exception:
+        if is_new_session:
+            chat_log.delete_session_if_empty(session_id)
+        raise
+    sources_consulted = [
+        SourceConsulted(rank=rank, url=result.url, title=result.title)
+        for rank, result in enumerate(result["ranked_results"], start=1)
+    ]
+    return ChatResponse(
+        answer=result["answer"],
+        citations=result["citations"],
+        sources_consulted=sources_consulted,
+        session_id=session_id,
+    )
 
 
 async def run_batch(requests: list[ChatRequest], concurrency_limit: int | None = None) -> list[ChatResponse]:

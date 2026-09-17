@@ -1,4 +1,4 @@
-from app.services.ranking_service import rank_and_filter
+from app.services.ranking_service import rank, rank_and_filter
 from app.services.search_service import SearchResult
 
 KEYWORDS = ["quantum computing", "applications"]
@@ -76,3 +76,31 @@ def test_stricter_threshold_ratio_can_drop_more():
     assert weakly_related in lenient
     assert weakly_related not in strict
     assert strongly_relevant in strict
+
+
+def test_rank_returns_every_result_none_dropped():
+    batch = [IRRELEVANT_PASTA, RELEVANT, IRRELEVANT_FASHION]
+    ranked = rank(batch, KEYWORDS)
+
+    assert {rr.result for rr in ranked} == set(batch)
+    assert ranked[0].result == RELEVANT  # highest-scoring first
+
+
+def test_rank_is_descending_by_score():
+    ranked = rank([RELEVANT, IRRELEVANT_PASTA, IRRELEVANT_FASHION], KEYWORDS)
+    scores = [rr.score for rr in ranked]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_rank_with_no_keywords_gives_every_result_zero_score_in_input_order():
+    batch = [IRRELEVANT_PASTA, RELEVANT]
+    ranked = rank(batch, [])
+    assert [rr.result for rr in ranked] == batch
+    assert all(rr.score == 0.0 for rr in ranked)
+
+
+def test_rank_and_filter_never_drops_more_than_rank_would_return():
+    batch = [RELEVANT, IRRELEVANT_PASTA, IRRELEVANT_FASHION]
+    ranked_urls = {rr.result.url for rr in rank(batch, KEYWORDS)}
+    filtered_urls = {r.url for r in rank_and_filter(batch, KEYWORDS)}
+    assert filtered_urls <= ranked_urls

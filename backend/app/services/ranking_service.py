@@ -13,41 +13,62 @@ class RankedResult:
     score: float
 
 
-def rank_and_filter(
-    results: list[SearchResult],
-    keywords: list[str],
-    threshold_ratio: float | None = None,
-) -> list[SearchResult]:
-    """Score results against keywords with BM25 and drop low-relevance ones.
+def rank(results: list[SearchResult], keywords: list[str]) -> list[RankedResult]:
+    """Score every result against the keywords with BM25 and return ALL of
+    them in ranked (descending score) order — nothing dropped.
 
-    A result survives only if its score is at least `threshold_ratio` of the
-    batch's top score (default from Settings.RANKING_RELEVANCE_THRESHOLD_RATIO).
-    Relative rather than absolute, since raw BM25 magnitude depends on corpus
-    size/idf and isn't comparable across queries.
+    This is the full top-10 list the frontend shows as "sources consulted"
+    (DPR §9), independent of which subset survives into `rank_and_filter`'s
+    embedding-stage cutoff. Ties (including the all-zero-score case, when
+    there's no keyword overlap at all) keep the original result order via a
+    stable sort.
     """
-    if not results or not keywords:
-        return list(results)
-
-    ratio = (
-        threshold_ratio
-        if threshold_ratio is not None
-        else get_settings().RANKING_RELEVANCE_THRESHOLD_RATIO
-    )
+    if not results:
+        return []
+    if not keywords:
+        return [RankedResult(result=r, score=0.0) for r in results]
 
     corpus = [tokenize(r.content) for r in results]
     bm25 = BM25Okapi(corpus)
     query_tokens = tokenize(" ".join(keywords))
     scores = bm25.get_scores(query_tokens)
 
-    max_score = max(scores) if len(scores) else 0.0
-    if max_score <= 0:
-        # No keyword overlap at all in the batch — no signal to filter on.
-        return list(results)
-
-    threshold = max_score * ratio
-    ranked = sorted(
+    # sorted() is stable, so equal scores preserve the input (Tavily
+    # relevance) order rather than shuffling on ties.
+    return sorted(
         (RankedResult(result=r, score=s) for r, s in zip(results, scores)),
         key=lambda ranked_result: ranked_result.score,
         reverse=True,
     )
+
+
+def rank_and_filter(
+    results: list[SearchResult],
+    keywords: list[str],
+    threshold_ratio: float | None = None,
+) -> list[SearchResult]:
+    """Rank, then drop low-relevance results before the (costlier) embedding
+    step.
+
+    A result survives only if its score is at least `threshold_ratio` of the
+    batch's top score (default from Settings.RANKING_RELEVANCE_THRESHOLD_RATIO).
+    Relative rather than absolute, since raw BM25 magnitude depends on corpus
+    size/idf and isn't comparable across queries. Returns the full ranked
+    list unfiltered when there's no keyword signal to filter on at all (no
+    keywords, or zero overlap in the whole batch).
+    """
+    ranked = rank(results, keywords)
+    if not ranked or not keywords:
+        return [rr.result for rr in ranked]
+
+    max_score = ranked[0].score
+    if max_score <= 0:
+        return [rr.result for rr in ranked]
+
+    ratio = (
+        threshold_ratio
+        if threshold_ratio is not None
+        else get_settings().RANKING_RELEVANCE_THRESHOLD_RATIO
+    )
+    threshold = max_score * ratio
     return [rr.result for rr in ranked if rr.score >= threshold]

@@ -1,3 +1,4 @@
+from langchain_core.exceptions import ModelError
 from langchain_google_genai._common import GoogleGenerativeAIError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
@@ -43,7 +44,17 @@ def _wait_for_gemini_retry_delay(retry_state):
 
 
 def _is_retryable(error: BaseException) -> bool:
-    return isinstance(error, (GoogleGenerativeAIError, ConnectionError, TimeoutError))
+    # ModelError is langchain_core's real common base for every provider
+    # error the currently-installed langchain-google-genai raises
+    # (GoogleAPIError for 5xx, GoogleRateLimitError for 429, etc. — all
+    # verified subclasses). GoogleGenerativeAIError (from ._common) is an
+    # older, unrelated exception type kept for backward compatibility in
+    # case any code path still raises it directly. Found live: a real
+    # transient 503 during the answer-quality eval (eval/run_eval.py) was
+    # NOT retried before this fix, because it surfaced as GoogleAPIError,
+    # which was never an instance of the previously-caught
+    # GoogleGenerativeAIError.
+    return isinstance(error, (ModelError, GoogleGenerativeAIError, ConnectionError, TimeoutError))
 
 
 # Shared retry policy for Gemini calls (embedding + generation): wait

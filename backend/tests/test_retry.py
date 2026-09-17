@@ -97,3 +97,34 @@ def test_gemini_retry_does_not_retry_non_transient_errors():
 
     with pytest.raises(ValueError):
         always_fails()
+
+
+def test_gemini_retry_retries_a_google_api_error_503(mocker):
+    """Regression test for a real bug found live during the answer-quality
+    eval run (eval/run_eval.py): a transient 503 from Gemini surfaces as
+    langchain_google_genai.chat_models.GoogleAPIError, which is NOT a
+    GoogleGenerativeAIError (a different, older exception class) — so it
+    used to skip retry entirely and fail the whole call on one transient
+    blip. GoogleAPIError (like every current langchain-google-genai
+    provider error) IS a langchain_core.exceptions.ModelError, which
+    _is_retryable now checks for.
+    """
+    from langchain_google_genai.chat_models import GoogleAPIError
+
+    call_count = {"n": 0}
+    response_json = {"error": {"code": 503, "status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."}}
+
+    @gemini_retry
+    def flaky():
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise GoogleAPIError(503, response_json)
+        return "ok"
+
+    recorded_sleeps = []
+    mocker.patch.object(flaky.retry, "sleep", side_effect=recorded_sleeps.append)
+
+    result = flaky()
+
+    assert result == "ok"
+    assert len(recorded_sleeps) == 1  # fell back to exponential backoff — a 503 carries no retryDelay

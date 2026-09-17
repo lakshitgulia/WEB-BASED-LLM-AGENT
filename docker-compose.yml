@@ -1,1 +1,58 @@
-# Docker Compose (backend + Postgres + Redis + Streamlit UI) — added in Phase 5 per DPR.md §13/§15.
+# One-command stack (DPR §13): `docker-compose up --build` starts Redis,
+# the FastAPI backend, and the React frontend (served behind nginx, which
+# also reverse-proxies /api/* to the backend — see frontend/nginx.conf).
+# Visit http://localhost:8080 for the app; http://localhost:8000/docs for
+# the raw API. Chroma and the graph checkpointer run embedded inside the
+# backend process, not as separate services (DPR §8's stated design).
+#
+# Requires a real .env at the repo root (same one local dev uses —
+# `cp .env.example .env` and fill in GOOGLE_API_KEY/TAVILY_API_KEY to
+# exercise live search+generation; the stack still boots without them,
+# per README.md, but /chat will fail until they're set).
+
+services:
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      # Overrides on top of .env: these are docker-network/volume specific,
+      # not user secrets, so they don't belong in .env itself.
+      REDIS_URL: redis://redis:6379/0
+      CHECKPOINTER_BACKEND: sqlite
+      CHECKPOINTER_SQLITE_PATH: /data/checkpoints.db
+      DATABASE_URL: sqlite:////data/app.db
+    volumes:
+      - backend_data:/data
+    ports:
+      - "8000:8000" # direct access to /docs and the raw API; the frontend reaches it via nginx's internal proxy instead
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  backend_data:

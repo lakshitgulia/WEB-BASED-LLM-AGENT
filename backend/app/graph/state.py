@@ -16,6 +16,7 @@ class GraphState(TypedDict, total=False):
     standalone_query: str
     keywords: list[str]
     raw_results: list[SearchResult]
+    ranked_results: list[SearchResult]  # full top-10, ranked, nothing dropped — DPR §9 "sources consulted"
     filtered_results: list[SearchResult]
     chunks: list[RetrievedChunk]
     retrieved_chunks: list[RetrievedChunk]

@@ -147,7 +147,7 @@ def test_batch_bounds_concurrency_with_a_semaphore(mocker):
         in_flight["max_seen"] = max(in_flight["max_seen"], in_flight["current"])
         await asyncio.sleep(0.01)
         in_flight["current"] -= 1
-        return {"answer": f"answer for {prompt}", "citations": []}
+        return {"answer": f"answer for {prompt}", "citations": [], "ranked_results": []}
 
     mocker.patch("app.core.concurrency.run", side_effect=fake_run)
     mocker.patch(
