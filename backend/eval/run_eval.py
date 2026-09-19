@@ -19,9 +19,9 @@ search, real Gemini generation — no mocks) and scores two things:
       built from a source's several chunks, or one sentence citing two
       sources, is otherwise scored as unsupported by construction.
 
-BUDGET: the free tier allows 20 generateContent calls/day (DPR §6) and every
-call here — generation and judging — draws on that same shared counter
-(app/core/rate_limiter.py). So the run is sized to the budget rather than
+BUDGET: the free tier allows 20 generateContent calls/day per key (DPR §6) and
+every call here — generation and judging — draws on the same pooled counters
+(app/services/gemini_key_pool.py). So the run is sized to the budget rather than
 fixed: judged prompts run first (2 calls each: generation + 1 batched
 judge), then the rest (1 call each), stopping when fewer than --reserve calls
 would remain. Results accumulate in eval/results.json across invocations, and
@@ -46,11 +46,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pydantic import BaseModel, Field  # noqa: E402
 
-from app.config import get_settings  # noqa: E402
-from app.core.rate_limiter import DailyQuotaExceeded, daily_remaining  # noqa: E402
+from app.core.rate_limiter import DailyQuotaExceeded  # noqa: E402
 from app.graph.pipeline import run  # noqa: E402
 from app.memory import chat_log  # noqa: E402
 from app.memory.checkpointer import close_checkpointer  # noqa: E402
+from app.services.gemini_key_pool import get_key_pool  # noqa: E402
 from app.services.llm_client import build_structured_llm, invoke_structured  # noqa: E402
 from app.services.text_utils import tokenize  # noqa: E402
 
@@ -224,22 +224,22 @@ def _summarize(results: dict) -> None:
 
 
 async def main(reserve: int, fresh: bool) -> None:
-    limit = get_settings().GENERATION_QUOTA_PER_DAY
+    pool = get_key_pool()
     results = _load(fresh)
     judge_llm = build_structured_llm(BatchJudgment)
 
     order = sorted(range(len(TEST_PROMPTS)), key=lambda i: (i not in JUDGED, i))  # judged sample first
     pending = [i for i in order if "error" in results.get(TEST_PROMPTS[i], {"error": True})]
     print(f"{len(TEST_PROMPTS) - len(pending)}/{len(TEST_PROMPTS)} prompts already done; today's remaining generation budget: "
-          f"{daily_remaining('generation', limit)}/{limit} (keeping {reserve} in reserve)")
+          f"{pool.remaining()}/{pool.capacity} (keeping {reserve} in reserve)")
 
     try:
         for i in pending:
             prompt, judged = TEST_PROMPTS[i], i in JUDGED
             cost = 2 if judged else 1
-            if daily_remaining("generation", limit) - cost < reserve:
+            if pool.remaining() - cost < reserve:
                 print(f"Stopping before prompt {i + 1}: it needs {cost} call(s) and only "
-                      f"{daily_remaining('generation', limit)} remain today with {reserve} reserved. Re-run after the daily reset to finish.")
+                      f"{pool.remaining()} remain today with {reserve} reserved. Re-run after the daily reset to finish.")
                 break
             print(f"[{i + 1}/{len(TEST_PROMPTS)}] {'(judged) ' if judged else ''}{prompt}", flush=True)
             try:

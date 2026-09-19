@@ -9,12 +9,9 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings
-from app.core import rate_limiter
 from app.core.rate_limiter import DailyQuotaExceeded, consume_daily, daily_remaining, mark_daily_exhausted
-from app.core.retry import gemini_retry, is_daily_quota_error
+from app.core.retry import is_daily_quota_error
 from app.main import app
-from app.services import llm_client
 from tests.test_retry import FakeClientError
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -124,102 +121,7 @@ def test_a_per_minute_429_or_any_other_error_is_not_a_daily_quota_error():
     assert is_daily_quota_error(ValueError("bug")) is False
 
 
-# --- the gated LLM ------------------------------------------------------------
-
-
-class _FakeInner:
-    def __init__(self, error=None):
-        self.calls = 0
-        self._error = error
-
-    def invoke(self, prompt):
-        self.calls += 1
-        if self._error is not None:
-            raise self._error
-        return "answer"
-
-
-@pytest.fixture
-def small_budget(mocker):
-    mocker.patch("app.services.llm_client.get_settings", return_value=Settings(GENERATION_QUOTA_PER_DAY=2))
-
-
-def test_gated_llm_counts_every_request_and_stops_before_calling_the_api_when_spent(small_budget):
-    inner = _FakeInner()
-    llm = llm_client._QuotaGatedLLM(inner)
-
-    assert llm.invoke("a") == "answer"
-    assert llm.invoke("b") == "answer"
-    with pytest.raises(DailyQuotaExceeded):
-        llm.invoke("c")
-
-    assert inner.calls == 2  # the refused call never reached Gemini
-
-
-def test_gated_llm_turns_a_real_daily_429_into_daily_quota_exceeded_and_never_retries_it(small_budget):
-    """Our counter thought there was room, but Google says the day is spent
-    (e.g. the same key is used elsewhere). It must be recorded, surfaced
-    clearly, and — unlike an ordinary 429 — NOT retried by tenacity.
-    """
-    inner = _FakeInner(error=_quota_error(DAILY_429))
-    llm = llm_client._QuotaGatedLLM(inner)
-
-    @gemini_retry
-    def call():
-        return llm.invoke("q")
-
-    with pytest.raises(DailyQuotaExceeded) as info:
-        call()
-
-    assert isinstance(info.value.__cause__, Exception) and is_daily_quota_error(info.value.__cause__)
-    assert inner.calls == 1
-    assert daily_remaining("generation", 2) == 0  # provider's word is now our counter
-
-
-def test_gated_llm_passes_other_errors_through_unchanged(small_budget):
-    llm = llm_client._QuotaGatedLLM(_FakeInner(error=ValueError("real bug")))
-    with pytest.raises(ValueError):
-        llm.invoke("q")
-
-
-def test_build_structured_llm_returns_the_gated_wrapper(mocker):
-    seen = {}
-
-    class _FakeChat:
-        def __init__(self, **kwargs):
-            seen.update(kwargs)
-
-        def with_structured_output(self, schema):
-            return _FakeInner()
-
-    mocker.patch("langchain_google_genai.ChatGoogleGenerativeAI", _FakeChat)
-    assert isinstance(llm_client.build_structured_llm(object), llm_client._QuotaGatedLLM)
-    # The Gemini SDK retries 429/5xx ITSELF (default 6 attempts) — requests our
-    # counter never sees. Observed 2026-09-19: Google reported the day spent
-    # at a local count of 7. tenacity must be the only retry layer.
-    assert seen["max_retries"] == 1
-
-
-# --- the preflight + the routes ------------------------------------------------
-
-
-def test_web_search_is_refused_before_spending_tavily_quota_when_the_day_is_spent(mocker, small_budget):
-    from app.graph.nodes import web_search_node
-
-    search = mocker.patch("app.services.search_service.search")
-    rate_limiter.mark_daily_exhausted("generation", 2)
-
-    with pytest.raises(DailyQuotaExceeded):
-        web_search_node({"standalone_query": "anything"})
-
-    search.assert_not_called()
-
-
-def test_web_search_proceeds_while_budget_remains(mocker, small_budget):
-    from app.graph.nodes import web_search_node
-
-    mocker.patch("app.services.search_service.search", return_value=["r"])
-    assert web_search_node({"standalone_query": "anything"}) == {"raw_results": ["r"]}
+# --- the route ------------------------------------------------------------------
 
 
 def test_chat_route_answers_429_with_a_clear_message_and_retry_after_when_the_day_is_spent(mocker):

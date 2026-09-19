@@ -1,0 +1,308 @@
+"""The Gemini key pool (app/services/gemini_key_pool.py): the only place that
+decides which key a call uses, falls back on a daily-quota 429, and keeps the
+combined budget.
+"""
+
+import logging
+
+import pytest
+
+from app.config import Settings
+from app.core.rate_limiter import DailyQuotaExceeded, daily_remaining, mark_daily_exhausted
+from app.core.retry import gemini_retry
+from app.services import embedding_service, llm_client
+from app.services.gemini_key_pool import GeminiKeyPool, Served, get_key_pool
+from tests.test_daily_quota import DAILY_429, PER_MINUTE_429, _quota_error
+
+LIMIT = 2
+
+
+class _Api:
+    """Stands in for Gemini: each key either answers or raises, and every
+    call is recorded, so a test can prove which keys were actually touched.
+    """
+
+    def __init__(self, behaviour: dict):
+        self.behaviour = behaviour
+        self.calls: list[str] = []
+
+    def __call__(self, api_key: str):
+        self.calls.append(api_key)
+        outcome = self.behaviour[api_key]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@pytest.fixture
+def pool():
+    return GeminiKeyPool(["primary-key", "secondary-key"], per_key_daily_limit=LIMIT)
+
+
+# --- fallback ---------------------------------------------------------------------
+
+
+def test_a_daily_429_on_the_primary_falls_back_to_the_secondary_which_serves_the_call(pool):
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": "answer"})
+
+    served = pool.call(api)
+
+    assert served == Served("answer", "key-2")  # which key served, without revealing it
+    assert api.calls == ["primary-key", "secondary-key"]  # one attempt each — "retries once"
+
+
+def test_once_the_primary_is_known_spent_later_calls_skip_it_without_touching_the_api(pool):
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": "answer"})
+    pool.call(api)
+    api.calls.clear()
+
+    assert pool.call(api).key_label == "key-2"
+    assert api.calls == ["secondary-key"]  # the spent key was not tried again
+
+
+def test_a_primary_spent_by_our_own_counter_is_skipped_before_any_api_call(pool):
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    api = _Api({"primary-key": "never", "secondary-key": "answer"})
+
+    assert pool.call(api).key_label == "key-2"
+    assert api.calls == ["secondary-key"]
+
+
+def test_the_primary_serves_while_it_has_budget_and_the_secondary_is_untouched(pool):
+    api = _Api({"primary-key": "answer", "secondary-key": "never"})
+
+    assert pool.call(api) == Served("answer", "key-1")
+    assert api.calls == ["primary-key"]
+
+
+# --- every key spent: a clean failure, not a loop -------------------------------------
+
+
+def test_when_both_keys_report_a_daily_429_the_call_fails_cleanly_after_one_attempt_each(pool):
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": _quota_error(DAILY_429)})
+
+    with pytest.raises(DailyQuotaExceeded) as info:
+        pool.call(api)
+
+    assert api.calls == ["primary-key", "secondary-key"]  # bounded: no retry storm, no third attempt
+    assert info.value.limit == 2 * LIMIT  # the message states the COMBINED budget
+    assert "midnight Pacific Time" in info.value.user_message
+    assert pool.remaining() == 0
+
+
+def test_a_pool_already_known_spent_refuses_without_touching_the_api_at_all(pool):
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    mark_daily_exhausted("generation:key-2", LIMIT)
+    api = _Api({"primary-key": "never", "secondary-key": "never"})
+
+    with pytest.raises(DailyQuotaExceeded):
+        pool.call(api)
+
+    assert api.calls == []
+
+
+def test_tenacity_does_not_retry_an_exhausted_pool(pool):
+    """The 'no silent retry storm' guarantee end to end: the app's real retry
+    layer wraps pool.call, and DailyQuotaExceeded must not be retried by it.
+    """
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": _quota_error(DAILY_429)})
+
+    @gemini_retry
+    def guarded():
+        return pool.call(api)
+
+    with pytest.raises(DailyQuotaExceeded):
+        guarded()
+
+    assert len(api.calls) == 2  # one pass over the keys, total
+
+
+# --- only a daily-quota 429 moves to the next key ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_quota_error(PER_MINUTE_429), ValueError("real bug"), ConnectionError("outage")],
+    ids=["per-minute 429", "bug", "outage"],
+)
+def test_any_other_error_propagates_untouched_and_does_not_switch_keys(pool, error):
+    """A real outage must not be masked by hopping keys."""
+    api = _Api({"primary-key": error, "secondary-key": "never"})
+
+    with pytest.raises(type(error)):
+        pool.call(api)
+
+    assert api.calls == ["primary-key"]
+
+
+# --- accounting -------------------------------------------------------------------------
+
+
+def test_the_budget_is_summed_across_keys_and_each_call_is_charged_to_the_key_that_served_it(pool):
+    assert (pool.capacity, pool.remaining()) == (2 * LIMIT, 2 * LIMIT)
+
+    api = _Api({"primary-key": "ok", "secondary-key": "ok"})
+    for _ in range(3):  # 2 spend the primary's budget, the 3rd falls to the secondary
+        pool.call(api)
+
+    assert daily_remaining("generation:key-1", LIMIT) == 0
+    assert daily_remaining("generation:key-2", LIMIT) == 1
+    assert pool.remaining() == 1
+    assert api.calls == ["primary-key", "primary-key", "secondary-key"]
+
+
+def test_the_provider_overrides_our_count_and_the_combined_total_follows(pool):
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": "ok"})
+
+    pool.call(api)  # our counter thought the primary had room; Google said no
+
+    assert pool.remaining() == LIMIT - 1  # primary: 0 (per Google), secondary: 1 left after serving
+
+
+def test_ensure_capacity_refuses_only_when_no_key_has_budget_left(pool):
+    pool.ensure_capacity()
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    pool.ensure_capacity()  # the secondary still has budget
+    mark_daily_exhausted("generation:key-2", LIMIT)
+    with pytest.raises(DailyQuotaExceeded):
+        pool.ensure_capacity()
+
+
+def test_active_key_is_the_one_the_next_call_would_use(pool):
+    assert pool.active_key() == "primary-key"
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    assert pool.active_key() == "secondary-key"
+    mark_daily_exhausted("generation:key-2", LIMIT)
+    assert pool.active_key() == "primary-key"  # all spent: the caller is refused elsewhere anyway
+
+
+# --- construction and secrecy -----------------------------------------------------------------
+
+
+def test_blank_and_duplicate_keys_are_dropped_and_order_is_kept():
+    pool = GeminiKeyPool(["", "a", "a", "b"], per_key_daily_limit=LIMIT)
+    assert pool.capacity == 2 * LIMIT
+    assert pool.call(lambda key: key) == Served("a", "key-1")
+
+
+def test_a_pool_with_no_key_fails_with_a_clear_message():
+    with pytest.raises(RuntimeError, match="GOOGLE_API_KEY"):
+        GeminiKeyPool(["", None], per_key_daily_limit=LIMIT)
+
+
+def test_no_key_material_reaches_the_repr_the_logs_or_the_error_message(pool, caplog):
+    api = _Api({"primary-key": _quota_error(DAILY_429), "secondary-key": _quota_error(DAILY_429)})
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(DailyQuotaExceeded) as info:
+        pool.call(api)
+
+    everything = repr(pool) + info.value.user_message + caplog.text
+    assert "primary-key" not in everything and "secondary-key" not in everything
+    assert "key-1" in caplog.text  # ...but the fallback IS visible, by label
+
+
+def test_settings_expose_the_keys_primary_first_and_skip_blanks():
+    both = Settings(_env_file=None, GOOGLE_API_KEY="p", GEMINI_API_KEY_2="s")
+    only_second = Settings(_env_file=None, GOOGLE_API_KEY="", GEMINI_API_KEY_2="s")
+    assert both.gemini_api_keys == ["p", "s"]
+    assert only_second.gemini_api_keys == ["s"]
+
+
+# --- wired into the real call sites --------------------------------------------------------------
+
+
+@pytest.fixture
+def two_keys(mocker):
+    settings = Settings(_env_file=None, GOOGLE_API_KEY="primary-key", GEMINI_API_KEY_2="secondary-key", GENERATION_QUOTA_PER_DAY=LIMIT)
+    mocker.patch("app.services.gemini_key_pool.get_settings", return_value=settings)
+    mocker.patch("app.services.llm_client.get_settings", return_value=settings)
+
+
+def _fake_chat(mocker, behaviour: dict):
+    """Patch ChatGoogleGenerativeAI so a client built for a key behaves as
+    `behaviour[key]` says; returns the list of (api_key, kwargs) it was built with.
+    """
+    built = []
+
+    class _Client:
+        def __init__(self, api_key):
+            self._api_key = api_key
+
+        def invoke(self, prompt):
+            outcome = behaviour[self._api_key]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    class _Chat:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+            self._api_key = kwargs["google_api_key"]
+
+        def with_structured_output(self, schema):
+            return _Client(self._api_key)
+
+    mocker.patch("langchain_google_genai.ChatGoogleGenerativeAI", _Chat)
+    return built
+
+
+def test_build_structured_llm_falls_back_to_the_secondary_key_through_the_real_retry_wrapper(mocker, two_keys):
+    built = _fake_chat(mocker, {"primary-key": _quota_error(DAILY_429), "secondary-key": "answer"})
+    llm = llm_client.build_structured_llm(object)
+
+    assert llm_client.invoke_structured(llm, "q") == "answer"
+
+    assert [b["google_api_key"] for b in built] == ["primary-key", "secondary-key"]
+    # The SDK's own hidden retries (default 6, uncounted) stay off: tenacity + the pool are the only retry layers.
+    assert all(b["max_retries"] == 1 for b in built)
+
+
+def test_build_structured_llm_fails_with_daily_quota_exceeded_when_both_keys_are_spent(mocker, two_keys):
+    built = _fake_chat(mocker, {"primary-key": _quota_error(DAILY_429), "secondary-key": _quota_error(DAILY_429)})
+    llm = llm_client.build_structured_llm(object)
+
+    with pytest.raises(DailyQuotaExceeded):
+        llm_client.invoke_structured(llm, "q")
+
+    assert len(built) == 2  # each key's client built once, each tried once — nothing more
+
+
+def test_the_generation_preflight_reads_the_pool(mocker, two_keys):
+    llm_client.ensure_generation_capacity()
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    llm_client.ensure_generation_capacity()  # the spare key still has budget
+    mark_daily_exhausted("generation:key-2", LIMIT)
+    with pytest.raises(DailyQuotaExceeded):
+        llm_client.ensure_generation_capacity()
+
+
+def test_web_search_is_refused_before_spending_tavily_quota_only_when_every_key_is_spent(mocker, two_keys):
+    from app.graph.nodes import web_search_node
+
+    search = mocker.patch("app.services.search_service.search", return_value=["r"])
+
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    assert web_search_node({"standalone_query": "q"}) == {"raw_results": ["r"]}  # the spare key covers it
+
+    mark_daily_exhausted("generation:key-2", LIMIT)
+    search.reset_mock()
+    with pytest.raises(DailyQuotaExceeded):
+        web_search_node({"standalone_query": "q"})
+    search.assert_not_called()
+
+
+def test_embeddings_take_their_key_from_the_pool(mocker, two_keys):
+    embeddings = mocker.patch("app.services.embedding_service.GoogleGenerativeAIEmbeddings")
+
+    embedding_service._build_embeddings()
+    assert embeddings.call_args.kwargs["google_api_key"] == "primary-key"
+
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    embedding_service._build_embeddings()
+    assert embeddings.call_args.kwargs["google_api_key"] == "secondary-key"
+
+
+def test_get_key_pool_is_built_from_settings(two_keys):
+    pool = get_key_pool()
+    assert pool.capacity == 2 * LIMIT
+    assert pool.active_key() == "primary-key"

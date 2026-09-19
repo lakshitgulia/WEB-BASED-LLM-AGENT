@@ -1,63 +1,54 @@
 from app.config import get_settings
-from app.core import rate_limiter
-from app.core.retry import gemini_retry, is_daily_quota_error
-
-_GENERATION_QUOTA_NAME = "generation"
+from app.core.retry import gemini_retry
+from app.services.gemini_key_pool import get_key_pool
 
 
-class _QuotaGatedLLM:
-    """Wraps a structured Gemini runnable so every generateContent REQUEST —
-    including each tenacity retry, since invoke_structured re-invokes this —
-    is counted against the per-day budget (DPR §6: 20/day/project on the
-    free tier). A call over budget raises DailyQuotaExceeded *before* touching
-    the API; if Google itself reports the daily quota spent while our counter
-    thought there was room, that's recorded and surfaced the same way rather
-    than being retried.
+class _PooledStructuredLLM:
+    """A structured-output Gemini runnable whose API key is chosen per call by
+    the key pool (app/services/gemini_key_pool.py) — which also counts the
+    request against that key's daily budget and falls back to the next key on
+    a daily-quota 429. This class only knows how to build a client for a key.
     """
 
-    def __init__(self, inner):
-        self._inner = inner
+    def __init__(self, schema):
+        self._schema = schema
+        self._clients = {}  # api_key -> structured client, built lazily
+
+    def _client_for(self, api_key: str):
+        if api_key not in self._clients:
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            # max_retries=1 = one attempt, no SDK-internal retry (it defaults
+            # to 6 and silently re-sends 429/5xx, requests no counter sees).
+            # Retries belong to tenacity in invoke_structured, where the pool
+            # counts each one.
+            llm = ChatGoogleGenerativeAI(model=get_settings().GENERATION_MODEL, google_api_key=api_key, max_retries=1)
+            self._clients[api_key] = llm.with_structured_output(self._schema)
+        return self._clients[api_key]
 
     def invoke(self, prompt):
-        limit = get_settings().GENERATION_QUOTA_PER_DAY
-        rate_limiter.consume_daily(_GENERATION_QUOTA_NAME, limit)
-        try:
-            return self._inner.invoke(prompt)
-        except Exception as exc:
-            if is_daily_quota_error(exc):
-                rate_limiter.mark_daily_exhausted(_GENERATION_QUOTA_NAME, limit)
-                raise rate_limiter.DailyQuotaExceeded.until_reset(_GENERATION_QUOTA_NAME, limit) from exc
-            raise
+        return get_key_pool().call(lambda api_key: self._client_for(api_key).invoke(prompt)).value
 
 
 def ensure_generation_capacity() -> None:
     """Fail fast, before spending Tavily/embedding quota on a turn whose
     final generation call could not happen anyway.
     """
-    settings = get_settings()
-    if rate_limiter.daily_remaining(_GENERATION_QUOTA_NAME, settings.GENERATION_QUOTA_PER_DAY) <= 0:
-        raise rate_limiter.DailyQuotaExceeded.until_reset(_GENERATION_QUOTA_NAME, settings.GENERATION_QUOTA_PER_DAY)
+    get_key_pool().ensure_capacity()
 
 
 def build_structured_llm(schema):
-    """Build a ChatGoogleGenerativeAI bound to Settings.GENERATION_MODEL,
-    constrained to the given Pydantic schema via structured output. Shared
-    by every service that needs a structured Gemini call (generation,
-    query contextualization) so the model/API-key wiring — and the quota
-    gate below — lives in one place.
+    """A Gemini runnable (Settings.GENERATION_MODEL) constrained to the given
+    Pydantic schema via structured output. Shared by every service that needs
+    a structured Gemini call (generation, query contextualization, the eval
+    judge), so the model wiring lives in one place and the key wiring in the
+    key pool.
 
     Quota-gated here, not in the callers: a caller that injects a fake llm
     for testing never reaches this function at all, so it never touches the
     quota gate either — exactly right, since no real quota is at risk then.
     """
-    from langchain_google_genai import ChatGoogleGenerativeAI
-
-    settings = get_settings()
-    # max_retries=1 = one attempt, no SDK-internal retry (it defaults to 6 and
-    # silently re-sends 429/5xx). Retries belong to tenacity in
-    # invoke_structured, where the quota gate counts each one.
-    llm = ChatGoogleGenerativeAI(model=settings.GENERATION_MODEL, google_api_key=settings.GOOGLE_API_KEY, max_retries=1)
-    return _QuotaGatedLLM(llm.with_structured_output(schema))
+    return _PooledStructuredLLM(schema)
 
 
 @gemini_retry

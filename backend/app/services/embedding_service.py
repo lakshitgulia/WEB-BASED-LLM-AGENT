@@ -40,12 +40,13 @@ def _build_embeddings() -> GoogleGenerativeAIEmbeddings:
     never touches the quota gate either — no real quota is at risk then.
     """
     from app.core import rate_limiter
+    from app.services.gemini_key_pool import get_key_pool
 
     settings = get_settings()
     rate_limiter.acquire_slot("embedding", settings.EMBED_QUOTA_PER_MINUTE)
     return GoogleGenerativeAIEmbeddings(
         model=EMBEDDING_MODEL,
-        google_api_key=settings.GOOGLE_API_KEY,
+        google_api_key=get_key_pool().active_key(),
         output_dimensionality=EMBEDDING_DIMENSIONS,
     )
 

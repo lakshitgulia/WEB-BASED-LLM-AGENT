@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     # External API keys — optional at startup; required only when the
     # corresponding service is actually called.
     GOOGLE_API_KEY: Optional[str] = None
+    # Optional second Gemini key, ideally from a separate Google account/project
+    # (each project has its own daily cap). Read ONLY by
+    # app/services/gemini_key_pool.py, via `gemini_api_keys` below.
+    GEMINI_API_KEY_2: Optional[str] = None
     TAVILY_API_KEY: Optional[str] = None
     LANGCHAIN_API_KEY: Optional[str] = None
 
@@ -83,7 +87,9 @@ class Settings(BaseSettings):
     # firsthand via repeated 429s this project ("limit: 100... FreeTier").
     EMBED_QUOTA_PER_MINUTE: int = 100
 
-    # generateContent budget PER DAY, per Google Cloud project, per model.
+    # generateContent budget PER DAY, per Google Cloud project, per model —
+    # i.e. PER KEY: app/services/gemini_key_pool.py counts each key against
+    # this and reports the sum (this x number of keys) as the total budget.
     # Real, observed limit for gemini-3.6-flash on the free tier: Google's
     # own 429 body on 2026-09-17 named quotaId
     # "GenerateRequestsPerDayPerProjectPerModel-FreeTier" with quotaValue 20
@@ -91,14 +97,22 @@ class Settings(BaseSettings):
     # trustworthy source). It replaces the earlier per-MINUTE placeholder,
     # which paced the wrong dimension. Enforced by app/core/rate_limiter.py
     # (consume_daily), counted per request incl. retries, reset at midnight
-    # Pacific Time. Keys from the SAME Google project share this budget;
-    # only keys from separate projects add capacity (DPR §6). Raise it if
-    # the project moves to a paid tier.
+    # Pacific Time. Keys from the SAME Google project share one budget; only
+    # keys from separate projects add capacity (DPR §6). Raise it if the
+    # project moves to a paid tier.
     GENERATION_QUOTA_PER_DAY: int = 20
 
     # How long a Tavily search result stays cached in Redis, keyed by the
     # standalone query text (DPR §8).
     SEARCH_CACHE_TTL_SECONDS: int = 3600
+
+    @property
+    def gemini_api_keys(self) -> list[str]:
+        """The configured Gemini keys, primary first, blanks dropped. The
+        only way code outside the key pool should ever ask for them — and it
+        shouldn't: go through get_key_pool().
+        """
+        return [key for key in (self.GOOGLE_API_KEY, self.GEMINI_API_KEY_2) if key]
 
 
 def _export_tracing_env(settings: Settings) -> None:

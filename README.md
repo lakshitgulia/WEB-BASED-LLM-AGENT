@@ -93,16 +93,23 @@ volume (`backend_data`), so they survive `docker-compose restart`.
 | `/sessions/{id}` | `DELETE` | Delete a session |
 | `/health` | `GET` | Liveness check |
 
-### Daily generation quota
+### Daily generation quota and the Gemini key pool
 
 Gemini's free tier allows a small number of `generateContent` calls per day
 (20 per model per Google Cloud project — `GENERATION_QUOTA_PER_DAY` in
-`.env`, default 20). The app counts every call, including retries, in Redis
-and refuses to start a turn it can't finish: `/chat` and `/chat/batch`
-return **HTTP 429** `{"code": "daily_quota_exhausted", "detail": ...}` with a
-`Retry-After` header, and `/chat/stream` sends an `error` event with the same
-code and message. The limit resets at midnight Pacific Time (per Google's
-documentation). Set `GENERATION_QUOTA_PER_DAY` higher if your key is on a paid tier.
+`.env`, default 20, applied **per key**). `app/services/gemini_key_pool.py`
+is the one place that chooses which key serves a call. Put a second key from a
+**separate Google account/project** in `GEMINI_API_KEY_2` (two keys from the
+same project share one cap) and the pool uses the primary until its daily
+quota is spent, then falls back to the second — each key tried at most once
+per call, so there is no retry storm, and a real outage is never masked by
+switching keys. Every call is counted in Redis per key, including retries.
+
+When every key is spent the app refuses a turn it can't finish: `/chat` and
+`/chat/batch` return **HTTP 429** `{"code": "daily_quota_exhausted", "detail": ...}`
+with a `Retry-After` header, and `/chat/stream` sends an `error` event with the
+same code and message. The limit resets at midnight Pacific Time (per Google's
+documentation).
 
 Any other failure on `/chat/stream` reaches the client only as a generic
 `internal_error` event; the full exception is logged server-side.
@@ -131,7 +138,7 @@ See DPR.md §12/§17 for the scoring methodology and the >=85% target.
 ```bash
 cd backend
 python -m eval.run_eval            # sized to today's remaining quota
-python -m eval.run_eval --reserve 6   # calls to leave untouched (default 6)
+python -m eval.run_eval --reserve 6   # calls to leave untouched across all keys (default 6)
 python -m eval.run_eval --fresh       # ignore saved results, start over
 ```
 
