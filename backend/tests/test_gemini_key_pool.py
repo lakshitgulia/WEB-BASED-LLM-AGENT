@@ -135,6 +135,30 @@ def test_any_other_error_propagates_untouched_and_does_not_switch_keys(pool, err
     assert api.calls == ["primary-key"]
 
 
+# --- a provider 5xx --------------------------------------------------------------------------
+
+
+def _overloaded():
+    from langchain_google_genai.chat_models import GoogleAPIError
+
+    return GoogleAPIError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."}})
+
+
+def test_a_503_is_reraised_untouched_does_not_switch_keys_and_IS_charged(pool):
+    """Charged on purpose: on 2026-09-20 Google's own 429 arrived at a local
+    count of 12 — 11 served calls plus 9 answered with 503 add up to exactly
+    the key's 20/day. Refunding 503s (tried, then reverted) under-counts and
+    sends calls into a real 429.
+    """
+    api = _Api({"primary-key": _overloaded(), "secondary-key": "never"})
+
+    with pytest.raises(type(_overloaded())):
+        pool.call(api)
+
+    assert api.calls == ["primary-key"]  # an outage is not masked by hopping keys
+    assert daily_remaining("generation:key-1", LIMIT) == LIMIT - 1
+
+
 # --- accounting -------------------------------------------------------------------------
 
 

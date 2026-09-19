@@ -103,7 +103,10 @@ is the one place that chooses which key serves a call. Put a second key from a
 same project share one cap) and the pool uses the primary until its daily
 quota is spent, then falls back to the second — each key tried at most once
 per call, so there is no retry storm, and a real outage is never masked by
-switching keys. Every call is counted in Redis per key, including retries.
+switching keys. Every call is counted in Redis per key, including retries —
+and including attempts Gemini answers with a 503 "high demand": Google
+charges those to the daily quota too (observed 2026-09-20), so an overloaded
+Gemini burns the budget through retries.
 
 When every key is spent the app refuses a turn it can't finish: `/chat` and
 `/chat/batch` return **HTTP 429** `{"code": "daily_quota_exhausted", "detail": ...}`

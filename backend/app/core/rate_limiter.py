@@ -130,6 +130,6 @@ def mark_daily_exhausted(name: str, limit: int, redis_client=None, now_fn=time.t
     client = redis_client or get_redis_client()
     now = _pacific_now(now_fn)
     key = _daily_key(name, now)
-    logger.warning("Provider reports the daily %s quota spent; local counter said %s of %s used.", name, client.get(key), limit)
+    logger.warning("Provider reports the daily %s quota spent; local counter said %s of %s used.", name, client.get(key) or 0, limit)
     client.set(key, limit)
     client.expire(key, 2 * 24 * 3600)

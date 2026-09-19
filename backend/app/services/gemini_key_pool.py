@@ -28,8 +28,11 @@ Anything that is not a daily-quota 429 (a 503, a bug) is NOT a reason to
 switch keys and propagates untouched to the caller's retry layer.
 
 Accounting: one Redis counter per key ("generation:key-1", ...), counted per
-request (a retry costs a unit). Google's word overrides ours: a real per-day
-429 sets that key's counter to its limit. Counters are keyed by POSITION in the
+request (a retry costs a unit) — INCLUDING attempts Google answered with a
+503 "high demand": observed live on 2026-09-20, 11 served + 9 such 503s exhausted
+a key's 20/day exactly. So retries are expensive when Gemini is overloaded.
+Google's word overrides ours: a real per-day 429 sets that key's counter to
+its limit. Counters are keyed by POSITION in the
 list, so reordering keys in .env mixes their counts until a real 429 re-syncs
 them. Two keys from the SAME project share one Google cap, which per-key
 counters cannot know — the second one's first call 429s and self-corrects.
