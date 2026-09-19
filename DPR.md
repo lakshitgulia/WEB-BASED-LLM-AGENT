@@ -1,8 +1,10 @@
 # Conversational Web-Grounded RAG Assistant
 
-*Detailed Project Report (DPR) · GenAI Internship Project · Built with Claude Code · Originally authored September 2026 · Updated September 2026 (v5 — finalizes multi-modal ingestion architecture, documents rejected alternatives, no guardrails work of any kind in scope)*
+*Detailed Project Report (DPR) · GenAI Internship Project · Built with Claude Code · Originally authored September 2026 · Updated September 2026 (v7 — removes GitHub Models, which was retired by GitHub on 2026-07-30, from the LLM gateway provider pool)*
 
-> **Revision note (v5):** This revision finalizes the multi-modal (PDF/image) ingestion design that v3 (§20) left as an unscoped future item, and formally records design paths that were evaluated in detail and deliberately **not** adopted, with the reasoning — a master/supervisor-agent orchestration layer, and **all** LLM guardrails work, including narrower forms of it (prompt-injection delimiting included). Documenting rejected approaches, not just accepted ones, is treated here as part of the DPR, not an omission — see new §21. Multi-modal input moves from "out of scope" (v1–v3) to **in scope**, using a Docling-first, ColPali-fallback hybrid routed through the existing `StateGraph` (no new orchestration framework). **Guardrails of any scope — full framework or a narrower targeted mitigation — are explicitly out of scope for this revision; §21.3 records that this was a deliberate decision, not an oversight.** All other sections carry forward from v3/v4 unless noted below.
+> **Revision note (v7):** GitHub Models — listed since v3 as the optional fifth provider in the gateway's fallback tier (§6) — was fully retired by GitHub on 2026-07-30 and is no longer available to anyone. Removed from the provider pool, the reference router config, the tech stack table, and the external-credentials list; no other design changes. The gateway remains a genuine four-provider pool (two pooled Gemini keys, Groq, OpenRouter, Hugging Face), which was always the actual resilience-bearing set — GitHub Models was optional/extra, not load-bearing, so this does not weaken the design. All v6 content otherwise carries forward unchanged.
+
+> **Revision note (v6):** This revision incorporates findings from Claude Code's first full Phase 7 reconciliation report (2026-09-19) against v5. It fixes real documentation drift v5 shipped with (missing endpoints/files in §10/§15, wrong cross-references, a dangling reference to a "standalone DPR_v3.md" that was never actually in the repo — §6 is now the single complete source), and records defects and open questions the audit surfaced that did not exist in any earlier version: an async/sqlite checkpointer defect that currently 500s every chat route under the Docker Compose config (§15), the real Gemini quota shape — 20 calls/day per project, not per-minute (§6) — and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15). None of this changes the v5 decisions on scope: multi-modal input remains in-scope via Docling-first/ColPali-fallback (§20), and a master/supervisor-agent layer and all guardrails work (full framework or narrow) remain explicitly out of scope (§21) — the audit confirmed zero drift into either forbidden area. All other sections carry forward from v5 unless noted below.
 
 ## Executive Summary
 
@@ -23,7 +25,7 @@ Two capabilities are treated as first-class requirements rather than add-ons: **
 - Keyword extraction and keyword-driven relevance scoring of search results.
 - Chunking, embedding, and vector retrieval over content fetched at query time.
 - Citation of every claim back to a source URL.
-- Detailed, keyword-comprehensive answers with a measurable quality bar (§18).
+- Detailed, keyword-comprehensive answers with a measurable quality bar (§17).
 - Display of the top search results actually consulted (up to 10).
 - Concurrent handling of multiple prompts/sessions.
 - Tracing/observability via LangSmith.
@@ -71,21 +73,45 @@ Unchanged from v3. No prompt-injection delimiting or other guardrail logic is ad
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-Unchanged from v3 §6 — two Gemini keys, Groq, OpenRouter (`:free` models only), Hugging Face, optional GitHub Models, pooled behind a LiteLLM `Router` with rate/token-limit load balancing, prompt-complexity tiering, and project-keyword routing. Full design, diagram, and reference code retained from v3; see the standalone DPR_v3.md for the unabridged §6 if needed, reproduced here in summary:
+**Correction (2026-09-19): there is no separate "DPR_v3.md" in the repository — this section is the single, complete, authoritative source for the gateway design. Any earlier reference implying a standalone file existed was a documentation error and is fixed here.** Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet. Full design:
 
+**Provider pool:** two Gemini keys (pooled — see quota note below), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. **GitHub Models was in this pool as an optional fifth provider through v6, but GitHub fully retired the service on 2026-07-30 — it no longer exists for anyone, new or existing. Removed from the design as of this revision; do not set up a GitHub token for this project.**
+
+**Three routing layers:**
 - **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
 - **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (Gemini) for harder prompts.
 - **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart`; simple lookups → `fast`. Checked before the complexity score.
-- Embeddings remain a direct Gemini call, not gateway-routed (§6.4 of v3).
-- Open item carried forward: confirm LangSmith traces calls made through non-Gemini providers (§6.7 of v3) — not yet verified.
+
+```python
+model_list = [
+    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_1"), "rpm": 15, "tpm": 1_000_000}},
+    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_2"), "rpm": 15, "tpm": 1_000_000}},
+    {"model_name": "fast", "litellm_params": {"model": "groq/llama-3.3-70b-versatile", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
+    {"model_name": "fallback", "litellm_params": {"model": "openrouter/meta-llama/llama-3.3-70b-instruct:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
+    {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
+]
+# GitHub Models was previously a fifth optional entry here (github/gpt-4o-mini) — removed,
+# service retired 2026-07-30, see the provider pool note above.
+
+router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
+                 fallbacks=[{"smart": ["fast", "fallback"]}, {"fast": ["fallback"]}],
+                 num_retries=2, cooldown_time=30)
+```
+
+- Embeddings remain a direct Gemini call, not gateway-routed.
+- Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified (nothing has been built yet).
+
+**Real quota math (found 2026-09-19, live-tested):** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project** (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`) — not the 15/minute figure earlier drafts of this section assumed. Two keys only pool into ~40/day if each key comes from a **separate Google Cloud project** — two keys under the *same* project share one 20/day cap. Confirmed for this project: the two Gemini keys will come from **two separate Google accounts**, which each get their own default project — so pooling will genuinely yield ~40/day once both keys are added. **`config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter is based on the wrong unit (per-minute, not per-day) and needs a per-day limiter added before this matters in practice** — tracked as a Phase 7 item, not deferred to Phase 8, since the current single-key system is already hitting this cap today.
+
+**Retry/rate-limiter ownership (open design question for Phase 8 kickoff, not yet decided):** the current `core/retry.py` and `core/rate_limiter.py` are written specifically around Gemini's exception types and a single global bucket. LiteLLM's `Router` has its own retry/cooldown/rpm-tpm tracking. These need to be reconciled — not simply stacked — before Phase 8 implementation starts, to avoid two retry policies fighting each other.
 
 ## 7. Technology Stack
 
 | Layer | Library / Service | Role |
 |---|---|---|
 | Orchestration | `langchain`, `langgraph` | Pipeline definition, state management, conditional routing (text **and** multi-modal branches) |
-| LLM Gateway | `litellm` (`Router`) | Multi-provider routing/failover — Gemini, Groq, OpenRouter, Hugging Face, optional GitHub Models |
-| LLM (text generation) | Gemini (`gemini-3.6-flash`) × 2, Groq, OpenRouter (`:free`), Hugging Face, GitHub Models (optional) | Query contextualization, text answer synthesis |
+| LLM Gateway | `litellm` (`Router`) | Multi-provider routing/failover — Gemini, Groq, OpenRouter, Hugging Face |
+| LLM (text generation) | Gemini (`gemini-3.6-flash`) × 2, Groq, OpenRouter (`:free`), Hugging Face | Query contextualization, text answer synthesis |
 | **Document parsing** *(new)* | `docling` | CPU-local structured text/table extraction from PDFs, PPTX, and other documents |
 | **Visual retrieval** *(new)* | `colpali-engine` (ColPali / ColQwen), `torch==2.5.1` (pinned — MPS compatibility fix), Apple Silicon MPS | Late-interaction visual page-image retrieval for scanned/chart-heavy documents, run locally, on-demand |
 | **Vision generation** *(new)* | An OpenRouter free vision-capable model (exact model ID checked at build time — free vision listings rotate) | Reads ColPali-retrieved page images, generates the answer for visual-path queries |
@@ -109,19 +135,27 @@ Unchanged from v3 §6 — two Gemini keys, Groq, OpenRouter (`:free` models only
 
 ## 8. External APIs & Credentials Required
 
-Unchanged from v3 (Gemini ×2, Groq, OpenRouter, Hugging Face, GitHub Models optional, Tavily, LangSmith). **No new external credential is required for multi-modal support** — Docling and ColPali both run locally at no API cost; the vision-generation step reuses the existing OpenRouter key with a different (free, vision-capable) model ID.
+Gemini ×2, Groq, OpenRouter, Hugging Face, Tavily, LangSmith. **GitHub Models removed as of this revision — retired 2026-07-30, see §6.** No new external credential is required for multi-modal support — Docling and ColPali both run locally at no API cost; the vision-generation step reuses the existing OpenRouter key with a different (free, vision-capable) model ID.
 
 ## 9. Data Storage Architecture
 
-Unchanged from v3, plus: the `messages` table also records which ingestion path handled a turn (`text` / `docling` / `colpali_vision`) alongside the existing `answered_by` provider field, so both dimensions are queryable independently in the evaluation harness (§18).
+Unchanged from v3, plus: the `messages` table also records which ingestion path handled a turn (`text` / `docling` / `colpali_vision`) alongside the existing `answered_by` provider field, so both dimensions are queryable independently in the evaluation harness (§17). **Known gap (found 2026-09-19):** there is no migration tool in the project (`create_all()` only) — adding these columns, and any future Phase 8/9 schema change, will not apply to an existing dev database or Docker volume. Adopting a lightweight migration approach (e.g. Alembic) is recommended before Phase 8/9 schema changes land, not after.
 
 ## 10. API Design
 
-Unchanged from v3 (`/chat`, `/chat/batch`, `/sessions`, `/sessions/{id}/history`, `/sessions/{id}` DELETE, `/health`), plus:
+**Correction (2026-09-19): this section was out of date — `/chat/stream` and the `sources_consulted` field, both already built and shipped in Phase 7, were missing.** Current actual endpoint list:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/chat` *(extended)* | `POST` (multipart) | Now optionally accepts a file (`attachment`) alongside `{session_id?, message}`. Response adds `ingested_via: "text" \| "docling" \| "colpali_vision"`. |
+| `/chat` | `POST` | Single prompt → `{answer, citations, sources_consulted, session_id}` |
+| `/chat/batch` | `POST` | Multiple prompts, concurrent |
+| `/chat/stream` | `POST` (SSE) | **Built in Phase 7, not previously documented here.** Streams pipeline status events (Searching → Reading top results → Generating) then a final `done` event with the answer. This is the frontend's actual send path. |
+| `/sessions` | `GET` | Lists all sessions (built in Phase 7) |
+| `/sessions/{id}/history` | `GET` | Full chat history for a session |
+| `/sessions/{id}` | `DELETE` | Clears a session |
+| `/health` | `GET` | Liveness/readiness |
+
+**Not yet decided (Phase 9 open item):** which route(s) accept a file attachment. `/chat` extended to multipart was the original plan, but the frontend's only real send path is `/chat/stream` (JSON) — this needs to be resolved before Phase 9 implementation starts, not assumed. Response would add `ingested_via: "text" | "docling" | "colpali_vision"` on whichever route(s) are chosen.
 
 ## 11. Concurrency, Traffic Handling & Scalability
 
@@ -146,17 +180,19 @@ Unchanged from v3.
 
 ## 15. Proposed Project Structure
 
+**Correction (2026-09-19): this tree was missing several files that already exist and shipped in Phase 7** (`core/streaming.py`, `eval/`, the Dockerfiles, `nginx.conf`). Fixed below, with Phase 8/9 additions still marked as planned, not yet present.
+
 ```
 websearch-rag/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py                    # now accepts multipart file uploads
+│   │   ├── main.py                    # Phase 9 (planned): will accept file uploads — route TBD, see §10
 │   │   ├── config.py
-│   │   ├── schemas.py                 # + ingested_via field
+│   │   ├── schemas.py                 # Phase 9 (planned): + ingested_via field
 │   │   ├── graph/
-│   │   │   ├── state.py               # + attachment, docling_quality fields
-│   │   │   ├── nodes.py               # + docling_extract, colpali_retrieve, vision_generate
-│   │   │   └── pipeline.py            # + conditional edges for attachment routing
+│   │   │   ├── state.py               # Phase 9 (planned): + attachment, docling_quality fields
+│   │   │   ├── nodes.py               # Phase 9 (planned): + docling_extract, colpali_retrieve, vision_generate
+│   │   │   └── pipeline.py            # Phase 9 (planned): + conditional edges for attachment routing
 │   │   ├── services/
 │   │   │   ├── keyword_extraction.py
 │   │   │   ├── search_service.py
@@ -165,34 +201,42 @@ websearch-rag/
 │   │   │   ├── contextualization_service.py
 │   │   │   ├── llm_service.py
 │   │   │   ├── llm_client.py
-│   │   │   ├── docling_service.py     # NEW — text/table extraction + quality check
-│   │   │   ├── colpali_service.py     # NEW — local MPS visual retrieval
+│   │   │   ├── docling_service.py     # PLANNED (Phase 9) — text/table extraction + quality check
+│   │   │   ├── colpali_service.py     # PLANNED (Phase 9) — local MPS visual retrieval
 │   │   │   └── text_utils.py
-│   │   ├── llm_gateway/
+│   │   ├── llm_gateway/                # PLANNED (Phase 8) — not yet created
 │   │   │   ├── router_config.py
 │   │   │   └── tier_selector.py
 │   │   ├── memory/
-│   │   │   ├── checkpointer.py
-│   │   │   └── chat_log.py            # + ingested_via, answered_by
+│   │   │   ├── checkpointer.py        # KNOWN DEFECT (2026-09-19): sync SqliteSaver used against an async graph — /chat, /chat/batch, /chat/stream all 500 under CHECKPOINTER_BACKEND=sqlite. Fix: AsyncSqliteSaver. Top Phase 7 priority.
+│   │   │   └── chat_log.py            # Phase 8/9 (planned): + ingested_via, answered_by columns — needs a migration tool (e.g. Alembic) first, see §9
 │   │   └── core/
 │   │       ├── concurrency.py
 │   │       ├── cache.py
-│   │       ├── rate_limiter.py
-│   │       └── retry.py
+│   │       ├── rate_limiter.py        # Gemini-specific today; reconcile with LiteLLM Router before Phase 8 (§6)
+│   │       ├── retry.py               # Gemini-specific today; reconcile with LiteLLM Router before Phase 8 (§6)
+│   │       └── streaming.py           # built in Phase 7 — was missing from this tree, now added
+│   ├── eval/                           # built in Phase 7 — was missing from this tree, now added
+│   │   └── run_eval.py                # 14-prompt keyword-coverage + LLM-judge harness; not yet completed a full run within the 20/day Gemini quota (§6) — needs reshaping (fewer judge calls) before it can finish in one day
 │   ├── tests/
-│   └── requirements.txt               # + docling, colpali-engine, torch==2.5.1
+│   ├── Dockerfile                      # built in Phase 7 — was missing from this tree, now added; not yet runtime-verified (no Docker installed as of 2026-09-19)
+│   └── requirements.txt               # Phase 8/9 (planned): + litellm, docling, colpali-engine, torch (version TBD — see torch/Python note below)
 ├── frontend/
 │   ├── src/
-│   │   ├── components/                # + file-attach control (not yet designed, §16)
+│   │   ├── components/                # Phase 9 (planned): + file-attach control — blocked on a Stitch design pass, not yet done (spec-only-UI rule, §16)
 │   │   ├── App.jsx
 │   │   └── main.jsx
+│   ├── Dockerfile                      # built in Phase 7 — was missing from this tree, now added
+│   ├── nginx.conf                      # built in Phase 7 — was missing from this tree, now added; SSE-safe /api proxy
 │   ├── index.html
 │   └── package.json
-├── docker-compose.yml
+├── docker-compose.yml                  # authored, YAML-validated, not yet runtime-verified; also currently sets CHECKPOINTER_BACKEND=sqlite, which hits the checkpointer defect above — do not sign off Phase 7 docker-compose verification until that's fixed
 ├── .env.example
 ├── DPR.md
 └── README.md
 ```
+
+**Open note on Phase 9's `torch==2.5.1` pin:** verified 2026-09-19 that this version does not exist for Python 3.13, which the backend currently targets (venv and Dockerfile both `python:3.13-slim`). Also, ColPali's MPS backend requires Apple Silicon, which is unavailable inside the Linux Docker container `docker-compose` builds — so the multi-modal path cannot run inside the one-command stack as originally scoped. Both need a decision before Phase 9 implementation starts (likely: run ColPali as a host-side process rather than in-container, and pin its own isolated dependency set rather than the whole backend's). Not resolved in this revision — tracked here so it isn't rediscovered from scratch at Phase 9 kickoff.
 
 ## 16. Development Roadmap & Current Status
 
