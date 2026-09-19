@@ -66,7 +66,7 @@ def test_generate_answer_puts_the_extracted_keywords_and_the_detail_requirement_
     assert "intermittent fasting, health benefits" in prompt
     assert "comprehensive, detailed answer" in prompt
     # Detail must not loosen grounding: the per-claim citation rule stays.
-    assert "followed by a citation marker" in prompt
+    assert "citation marker" in prompt
 
 
 def test_generate_answer_without_keywords_says_none_extracted_rather_than_an_empty_list():
@@ -76,3 +76,18 @@ def test_generate_answer_without_keywords_says_none_extracted_rather_than_an_emp
     generate_answer("q", chunks, llm=llm)
 
     assert "(none extracted)" in llm.received_prompts[0]
+
+
+def test_the_prompt_forbids_filling_in_background_knowledge_and_unstated_connections():
+    """The grounding rules exist because the first eval run's unsupported
+    sentences were all inferred glue (causes, purposes, roles, comparisons)
+    rather than invented facts. Pin the rules, not the exact wording.
+    """
+    llm = FakeStructuredLLM(AnswerWithCitations(answer="x [1].", citations=[Citation(index=1, url="https://a.example", title="A")]))
+    generate_answer("q", [RetrievedChunk(text="t", url="https://a.example", title="A")], llm=llm)
+    prompt = llm.received_prompts[0]
+
+    assert "EXPLICITLY states" in prompt
+    assert "Do not infer" in prompt
+    assert "Grounding always beats length" in prompt
+    assert "at the end of EVERY sentence" in prompt
