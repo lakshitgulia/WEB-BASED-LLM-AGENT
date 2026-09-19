@@ -18,7 +18,7 @@ def rank(results: list[SearchResult], keywords: list[str]) -> list[RankedResult]
     them in ranked (descending score) order — nothing dropped.
 
     This is the full top-10 list the frontend shows as "sources consulted"
-    (DPR §9), independent of which subset survives into `rank_and_filter`'s
+    (DPR §9), independent of which subset survives `filter_ranked`'s
     embedding-stage cutoff. Ties (including the all-zero-score case, when
     there's no keyword overlap at all) keep the original result order via a
     stable sort.
@@ -42,27 +42,22 @@ def rank(results: list[SearchResult], keywords: list[str]) -> list[RankedResult]
     )
 
 
-def rank_and_filter(
-    results: list[SearchResult],
-    keywords: list[str],
-    threshold_ratio: float | None = None,
-) -> list[SearchResult]:
-    """Rank, then drop low-relevance results before the (costlier) embedding
-    step.
+def filter_ranked(ranked: list[RankedResult], threshold_ratio: float | None = None) -> list[SearchResult]:
+    """Drop low-relevance results from an already-ranked list, before the
+    (costlier) embedding step.
 
     A result survives only if its score is at least `threshold_ratio` of the
     batch's top score (default from Settings.RANKING_RELEVANCE_THRESHOLD_RATIO).
     Relative rather than absolute, since raw BM25 magnitude depends on corpus
-    size/idf and isn't comparable across queries. Returns the full ranked
-    list unfiltered when there's no keyword signal to filter on at all (no
-    keywords, or zero overlap in the whole batch).
-    """
-    ranked = rank(results, keywords)
-    if not ranked or not keywords:
-        return [rr.result for rr in ranked]
+    size/idf and isn't comparable across queries. Returns everything when
+    there's no keyword signal to filter on at all (no keywords, or zero
+    overlap in the whole batch — both yield an all-zero top score).
 
-    max_score = ranked[0].score
-    if max_score <= 0:
+    Takes the output of `rank()` instead of re-scoring raw results, so the
+    graph scores each batch with BM25 exactly once and derives both the
+    full "sources consulted" list and this filtered subset from that one pass.
+    """
+    if not ranked or ranked[0].score <= 0:
         return [rr.result for rr in ranked]
 
     ratio = (
@@ -70,5 +65,5 @@ def rank_and_filter(
         if threshold_ratio is not None
         else get_settings().RANKING_RELEVANCE_THRESHOLD_RATIO
     )
-    threshold = max_score * ratio
+    threshold = ranked[0].score * ratio
     return [rr.result for rr in ranked if rr.score >= threshold]

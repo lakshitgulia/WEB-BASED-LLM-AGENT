@@ -2,14 +2,13 @@ from app.schemas import AnswerWithCitations
 
 # Single, reviewable location for every prompt template this service uses.
 #
-# Revised for DPR §16's explicit answer-quality bar (keyword/topic coverage
-# + citation validity, both ≥85% — see backend/eval/run_eval.py for the
-# scored harness this was tuned against). The original version above
-# produced short, loosely-related answers with no requirement to actually
-# work through the extracted keywords or use more than a sliver of the
-# retrieved material — this version requires both, while keeping every
-# claim traceable to a real excerpt (detail is not traded off against
-# grounding: rule 2 below is unchanged in spirit from the original).
+# Written to meet DPR's answer-quality bar (keyword/topic coverage + citation
+# validity, both >=85% — scored by backend/eval/run_eval.py). NOTE: that bar
+# has NOT been demonstrated yet — the eval harness has never completed a
+# full run (see DPR §16 Phase 7 status); this prompt is unvalidated against
+# it. It requires the answer to work through the extracted keywords and use
+# the retrieved material in depth, while keeping every claim traceable to a
+# real excerpt (detail is never traded off against grounding — rule 2).
 PROMPTS = {
     "answer_generation": (
         "You are a research assistant that answers questions using ONLY the "

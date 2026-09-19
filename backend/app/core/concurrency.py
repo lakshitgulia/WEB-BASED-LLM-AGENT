@@ -4,40 +4,48 @@ import uuid
 from app.config import get_settings
 from app.graph.pipeline import run
 from app.memory import chat_log
-from app.schemas import ChatRequest, ChatResponse, SourceConsulted
+from app.schemas import ChatRequest, ChatResponse, consulted_sources
+
+
+def begin_turn(request: ChatRequest) -> tuple[str, str, bool]:
+    """Resolve the session for one turn and mint its turn id — the one place
+    both /chat (below) and /chat/stream (core/streaming.py) do this.
+    Returns (session_id, turn_id, is_new_session).
+
+    A brand-new session gets its title here, once, from the first message —
+    the "short auto-generated title" the sidebar shows, capped so a long
+    first message doesn't blow out a session-list row.
+    """
+    is_new_session = request.session_id is None
+    title = request.message[:60] if is_new_session else None
+    session_id = chat_log.ensure_session(request.session_id, title=title)
+    return session_id, uuid.uuid4().hex, is_new_session
+
+
+def abort_turn(session_id: str, is_new_session: bool) -> None:
+    """A turn's graph run failed: roll back the just-created (empty,
+    message-less) session row rather than leave it orphaned in the database
+    — see chat_log.delete_session_if_empty. A follow-up in an EXISTING
+    session is never touched.
+    """
+    if is_new_session:
+        chat_log.delete_session_if_empty(session_id)
 
 
 async def run_chat_turn(request: ChatRequest) -> ChatResponse:
     """Run one full graph turn end to end — the single unit of work shared
-    by both POST /chat and POST /chat/batch, so there's exactly one place
-    that resolves a session_id and invokes the graph.
-
-    If the session was newly created for this call and the graph then
-    fails, the just-created (empty, message-less) session row is rolled
-    back rather than left orphaned in the database — see
-    chat_log.delete_session_if_empty.
+    by both POST /chat and POST /chat/batch.
     """
-    is_new_session = request.session_id is None
-    # Title is set once, at creation, from the first message — matches the
-    # "short auto-generated title" the sidebar has always shown; capped so
-    # a long first message doesn't blow out the session list's row width.
-    title = request.message[:60] if is_new_session else None
-    session_id = chat_log.ensure_session(request.session_id, title=title)
-    turn_id = uuid.uuid4().hex
+    session_id, turn_id, is_new_session = begin_turn(request)
     try:
         result = await run(request.message, session_id=session_id, turn_id=turn_id)
     except Exception:
-        if is_new_session:
-            chat_log.delete_session_if_empty(session_id)
+        abort_turn(session_id, is_new_session)
         raise
-    sources_consulted = [
-        SourceConsulted(rank=rank, url=result.url, title=result.title)
-        for rank, result in enumerate(result["ranked_results"], start=1)
-    ]
     return ChatResponse(
         answer=result["answer"],
         citations=result["citations"],
-        sources_consulted=sources_consulted,
+        sources_consulted=consulted_sources(result["ranked_results"]),
         session_id=session_id,
     )
 

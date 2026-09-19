@@ -48,3 +48,7 @@ frontend/.stitch-reference/
 
 # mcp
 .mcp.json
+
+# Eval harness output (backend/eval/run_eval.py)
+backend/eval/*.log
+backend/eval/results_*.json

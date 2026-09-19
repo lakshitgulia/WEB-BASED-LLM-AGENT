@@ -1,7 +1,7 @@
 import re
 
 from app.graph.state import GraphState
-from app.schemas import Citation
+from app.schemas import Citation, consulted_sources
 from app.services import (
     contextualization_service,
     embedding_service,
@@ -28,9 +28,11 @@ def web_search_node(state: GraphState) -> dict:
 
 
 def rank_filter_node(state: GraphState) -> dict:
-    ranked = [rr.result for rr in ranking_service.rank(state["raw_results"], state["keywords"])]
-    filtered = ranking_service.rank_and_filter(state["raw_results"], state["keywords"])
-    return {"ranked_results": ranked, "filtered_results": filtered}
+    ranked = ranking_service.rank(state["raw_results"], state["keywords"])
+    return {
+        "ranked_results": [rr.result for rr in ranked],
+        "filtered_results": ranking_service.filter_ranked(ranked),
+    }
 
 
 def chunk_embed_retrieve_node(state: GraphState) -> dict:
@@ -119,10 +121,7 @@ def persist_turn_node(state: GraphState) -> dict:
         snippet = matching_chunk.text[:200] if matching_chunk else None
         citations_payload.append({"url": citation.url, "title": citation.title, "snippet": snippet})
 
-    sources_consulted_payload = [
-        {"rank": rank, "url": result.url, "title": result.title}
-        for rank, result in enumerate(state["ranked_results"], start=1)
-    ]
+    sources_consulted_payload = [s.model_dump() for s in consulted_sources(state["ranked_results"])]
 
     chat_log.append_message(session_id, role="user", content=state["prompt"])
     chat_log.append_message(

@@ -14,7 +14,7 @@ async function request(path, options) {
   if (!res.ok) {
     throw new Error(`${options?.method ?? "GET"} ${path} failed: ${res.status}`);
   }
-  return res.status === 204 ? null : res.json();
+  return res.json();
 }
 
 /** GET /sessions — SessionOut[] */

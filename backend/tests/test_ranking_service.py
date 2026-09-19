@@ -1,7 +1,16 @@
-from app.services.ranking_service import rank, rank_and_filter
+from app.services.ranking_service import filter_ranked, rank
 from app.services.search_service import SearchResult
 
 KEYWORDS = ["quantum computing", "applications"]
+
+
+def rank_and_filter(results, keywords, threshold_ratio=None):
+    """rank() -> filter_ranked(), the exact two-step composition the graph's
+    rank_filter_node performs (nodes.py) — spelled out once here so each
+    test below reads as one behavior, not two calls.
+    """
+    return filter_ranked(rank(results, keywords), threshold_ratio)
+
 
 RELEVANT = SearchResult(
     title="Quantum Computing Applications in Cryptography",
@@ -99,7 +108,7 @@ def test_rank_with_no_keywords_gives_every_result_zero_score_in_input_order():
     assert all(rr.score == 0.0 for rr in ranked)
 
 
-def test_rank_and_filter_never_drops_more_than_rank_would_return():
+def test_filter_ranked_never_returns_more_than_rank_did():
     batch = [RELEVANT, IRRELEVANT_PASTA, IRRELEVANT_FASHION]
     ranked_urls = {rr.result.url for rr in rank(batch, KEYWORDS)}
     filtered_urls = {r.url for r in rank_and_filter(batch, KEYWORDS)}

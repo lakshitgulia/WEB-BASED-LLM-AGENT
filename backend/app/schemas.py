@@ -12,7 +12,7 @@ class Citation(BaseModel):
 class SourceConsulted(BaseModel):
     """One entry of the full ranked top-10 search results for a turn — DPR
     §9. A superset of `citations`: every cited source is also here, but
-    most of these were never cited (dropped by rank_and_filter, or ranked
+    most of these were never cited (dropped by filter_ranked, or ranked
     low by the retrieval step), and this is what lets the UI show the user
     everything that was actually searched, not only what the model quoted.
     """
@@ -20,6 +20,14 @@ class SourceConsulted(BaseModel):
     rank: int
     url: str
     title: str
+
+
+def consulted_sources(ranked_results) -> list[SourceConsulted]:
+    """The one place a graph state's `ranked_results` becomes the API's
+    `sources_consulted` list (rank is 1-based, in ranked order) — used by the
+    live response, the SSE `done` event, and what gets persisted.
+    """
+    return [SourceConsulted(rank=rank, url=r.url, title=r.title) for rank, r in enumerate(ranked_results, start=1)]
 
 
 class AnswerWithCitations(BaseModel):

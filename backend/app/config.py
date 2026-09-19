@@ -64,8 +64,8 @@ class Settings(BaseSettings):
     # Short-term (thread/session) memory backend for the LangGraph
     # checkpointer (DPR §4.1): "memory" (dev default, resets on restart),
     # "sqlite" (durable, single-process — langgraph-checkpoint-sqlite), or
-    # "postgres" (production path, langgraph-checkpoint-postgres — not
-    # wired yet, see memory/checkpointer.py).
+    # "postgres" (documented stub only — raises NotImplementedError; see
+    # memory/checkpointer.py).
     CHECKPOINTER_BACKEND: str = "memory"
     CHECKPOINTER_SQLITE_PATH: str = "checkpoints.db"
 
@@ -82,10 +82,13 @@ class Settings(BaseSettings):
     # firsthand via repeated 429s this project ("limit: 100... FreeTier").
     EMBED_QUOTA_PER_MINUTE: int = 100
 
-    # generateContent free-tier limit — NOT independently confirmed this
-    # project (we've never hit a generation 429, only embedding ones). A
-    # conservative placeholder pending real observed usage; adjust once
-    # actual traffic patterns are known.
+    # Per-MINUTE pacing for generateContent. Still an unconfirmed placeholder
+    # — and, as of the 2026-09-17 live eval run, known to be the WRONG
+    # dimension for the binding constraint: Google's own 429 body reported
+    # quotaId "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+    # quotaValue 20 for gemini-3.6-flash — a DAILY cap of 20 requests, which
+    # this per-minute limiter does nothing to prevent exhausting. No daily
+    # limiter exists yet (open Phase 7 item 8; see DPR §16).
     GENERATION_QUOTA_PER_MINUTE: int = 15
 
     # How long a Tavily search result stays cached in Redis, keyed by the

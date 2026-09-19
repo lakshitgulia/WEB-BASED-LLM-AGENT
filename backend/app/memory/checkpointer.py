@@ -36,11 +36,16 @@ def get_checkpointer() -> BaseCheckpointSaver:
     Settings.CHECKPOINTER_BACKEND (DPR §4.1):
 
     - "memory": InMemorySaver — dev default, resets on restart.
-    - "sqlite": SqliteSaver — durable, single-process (langgraph-checkpoint-
-      sqlite, already in requirements.txt). Accepted backend for this whole
-      deliverable, including production — see Phase 4 report.
-    - "postgres": documented stub only, not wired — stays a stub through
-      Phase 5 per standing decision.
+    - "sqlite": SqliteSaver — the DPR's chosen durable backend
+      (langgraph-checkpoint-sqlite, already in requirements.txt).
+      KNOWN DEFECT (found in the Phase 7 reconciliation): SqliteSaver is a
+      SYNC saver, but every chat route drives the graph with the async
+      `ainvoke`/`astream`, so with this backend /chat, /chat/batch and
+      /chat/stream all fail with "The SqliteSaver does not support async
+      methods". Only "memory" works end to end today; AsyncSqliteSaver
+      (aiosqlite is already a transitive dependency) is the intended fix.
+    - "postgres": documented stub only, not wired — an accepted deviation
+      (DPR: SQLite is the durable backend), not a gap.
     """
     settings = get_settings()
     backend = settings.CHECKPOINTER_BACKEND
@@ -64,8 +69,8 @@ def get_checkpointer() -> BaseCheckpointSaver:
 
     if backend == "postgres":
         raise NotImplementedError(
-            "CHECKPOINTER_BACKEND='postgres' is not wired — it stays a "
-            "documented stub through Phase 5. Set 'memory' or 'sqlite'."
+            "CHECKPOINTER_BACKEND='postgres' is not wired — it is a "
+            "documented stub. Set 'memory' or 'sqlite'."
         )
 
     raise ValueError(f"Unknown CHECKPOINTER_BACKEND: {backend!r}")

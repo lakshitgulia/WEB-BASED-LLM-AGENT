@@ -140,10 +140,17 @@ async def citation_validity(answer: str, citations, retrieved_chunks, judge_llm)
 async def evaluate_prompt(prompt: str, judge_llm) -> dict:
     session_id = chat_log.ensure_session(title=f"[eval] {prompt[:50]}")
     turn_id = uuid.uuid4().hex
-    state = await run(prompt, session_id=session_id, turn_id=turn_id)
+    try:
+        state = await run(prompt, session_id=session_id, turn_id=turn_id)
 
-    kw_score, kw_details = keyword_coverage(state["keywords"], state["answer"])
-    cit_score, cit_details = await citation_validity(state["answer"], state["citations"], state["retrieved_chunks"], judge_llm)
+        kw_score, kw_details = keyword_coverage(state["keywords"], state["answer"])
+        cit_score, cit_details = await citation_validity(
+            state["answer"], state["citations"], state["retrieved_chunks"], judge_llm
+        )
+    finally:
+        # Eval turns are throwaway — don't leave them (or, when run() fails
+        # mid-turn, an empty orphan row) in the real dev database.
+        chat_log.delete_session(session_id)
 
     return {
         "prompt": prompt,

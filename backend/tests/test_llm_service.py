@@ -54,3 +54,25 @@ def test_generate_answer_returns_the_exact_structured_schema_fields():
     assert set(Citation.model_fields.keys()) == {"index", "url", "title"}
     assert result.answer == "answer [1]"
     assert result.citations[0].index == 1
+
+
+def test_generate_answer_puts_the_extracted_keywords_and_the_detail_requirement_in_the_prompt():
+    chunks = [RetrievedChunk(text="text", url="https://x.example", title="X")]
+    llm = FakeStructuredLLM(AnswerWithCitations(answer="a [1]", citations=[Citation(index=1, url="https://x.example", title="X")]))
+
+    generate_answer("q", chunks, keywords=["intermittent fasting", "health benefits"], llm=llm)
+
+    prompt = llm.received_prompts[0]
+    assert "intermittent fasting, health benefits" in prompt
+    assert "comprehensive, detailed answer" in prompt
+    # Detail must not loosen grounding: the per-claim citation rule stays.
+    assert "followed by a citation marker" in prompt
+
+
+def test_generate_answer_without_keywords_says_none_extracted_rather_than_an_empty_list():
+    chunks = [RetrievedChunk(text="text", url="https://x.example", title="X")]
+    llm = FakeStructuredLLM(AnswerWithCitations(answer="a", citations=[]))
+
+    generate_answer("q", chunks, llm=llm)
+
+    assert "(none extracted)" in llm.received_prompts[0]
