@@ -1,7 +1,17 @@
+import logging
 import time
 import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.core.cache import get_redis_client
+
+# Google resets Gemini API daily quotas at midnight Pacific Time (their
+# documented behavior for the "PerDay" quota metrics — not independently
+# verified against this project's own key).
+_QUOTA_TZ = ZoneInfo("America/Los_Angeles")
+
+logger = logging.getLogger(__name__)
 
 
 def acquire_slot(
@@ -50,3 +60,76 @@ def acquire_slot(
         else:
             wait_for = 0.1
         sleep_fn(max(wait_for, 0.05))
+
+
+class DailyQuotaExceeded(Exception):
+    """A per-day quota (e.g. Gemini free tier's 20 generateContent calls/day
+    per project) is used up. Raised instead of blocking like acquire_slot:
+    the wait is hours, not seconds, and the caller can't usefully sleep
+    through it — the user needs to be told. Not a langchain ModelError, so
+    core/retry.py never retries it.
+    """
+
+    def __init__(self, name: str, limit: int, resets_in_seconds: float):
+        self.name = name
+        self.limit = limit
+        self.resets_in_seconds = resets_in_seconds
+        hours, minutes = divmod(int(resets_in_seconds // 60) + 1, 60)
+        wait = f"{hours}h {minutes}m" if hours else f"{minutes}m"
+        self.user_message = (
+            f"The daily limit for AI answers has been reached ({limit} per day on the free tier). "
+            f"It resets at midnight Pacific Time — about {wait} from now."
+        )
+        super().__init__(self.user_message)
+
+    @classmethod
+    def until_reset(cls, name: str, limit: int) -> "DailyQuotaExceeded":
+        """The error for a budget that is spent RIGHT NOW."""
+        return cls(name, limit, seconds_until_daily_reset())
+
+
+def _daily_key(name: str, now: datetime) -> str:
+    return f"quota:daily:{name}:{now.date().isoformat()}"
+
+
+def _pacific_now(now_fn) -> datetime:
+    return datetime.fromtimestamp(now_fn(), tz=_QUOTA_TZ)
+
+
+def seconds_until_daily_reset(now_fn=time.time) -> float:
+    now = _pacific_now(now_fn)
+    next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (next_midnight - now).total_seconds()
+
+
+def daily_remaining(name: str, limit: int, redis_client=None, now_fn=time.time) -> int:
+    client = redis_client or get_redis_client()
+    used = int(client.get(_daily_key(name, _pacific_now(now_fn))) or 0)
+    return max(limit - used, 0)
+
+
+def consume_daily(name: str, limit: int, redis_client=None, now_fn=time.time) -> None:
+    """Count one call against today's (Pacific-time) budget, or raise
+    DailyQuotaExceeded if it's already spent. Counted per REQUEST, so a
+    retried call costs another unit, matching what the provider bills.
+    """
+    client = redis_client or get_redis_client()
+    now = _pacific_now(now_fn)
+    key = _daily_key(name, now)
+    if client.incr(key) > limit:
+        client.decr(key)  # don't let refused calls push the counter past the limit
+        raise DailyQuotaExceeded(name, limit, seconds_until_daily_reset(now_fn))
+    client.expire(key, 2 * 24 * 3600)
+
+
+def mark_daily_exhausted(name: str, limit: int, redis_client=None, now_fn=time.time) -> None:
+    """The provider itself reported the daily quota is spent (a real 429)
+    while our counter thought there was room — e.g. the same key is used
+    elsewhere (the eval harness, another machine). Trust the provider.
+    """
+    client = redis_client or get_redis_client()
+    now = _pacific_now(now_fn)
+    key = _daily_key(name, now)
+    logger.warning("Provider reports the daily %s quota spent; local counter said %s of %s used.", name, client.get(key), limit)
+    client.set(key, limit)
+    client.expire(key, 2 * 24 * 3600)

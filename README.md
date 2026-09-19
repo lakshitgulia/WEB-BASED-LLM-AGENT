@@ -89,8 +89,23 @@ volume (`backend_data`), so they survive `docker-compose restart`.
 | `/chat/batch` | `POST` | Multiple prompts, run concurrently |
 | `/sessions` | `GET` | List all sessions (id, title, last-updated) |
 | `/sessions/{id}/history` | `GET` | Full message history for one session |
+| `/sessions/{id}` | `PATCH` | Rename a session — body `{"title": "..."}` (1–120 chars); 404 if it doesn't exist |
 | `/sessions/{id}` | `DELETE` | Delete a session |
 | `/health` | `GET` | Liveness check |
+
+### Daily generation quota
+
+Gemini's free tier allows a small number of `generateContent` calls per day
+(20 per model per Google Cloud project — `GENERATION_QUOTA_PER_DAY` in
+`.env`, default 20). The app counts every call, including retries, in Redis
+and refuses to start a turn it can't finish: `/chat` and `/chat/batch`
+return **HTTP 429** `{"code": "daily_quota_exhausted", "detail": ...}` with a
+`Retry-After` header, and `/chat/stream` sends an `error` event with the same
+code and message. The limit resets at midnight Pacific Time (per Google's
+documentation). Set `GENERATION_QUOTA_PER_DAY` higher if your key is on a paid tier.
+
+Any other failure on `/chat/stream` reaches the client only as a generic
+`internal_error` event; the full exception is logged server-side.
 
 ## Running tests
 
@@ -110,17 +125,21 @@ pytest -m live
 
 ## Running the answer-quality evaluation harness
 
-Makes real Tavily + Gemini calls — needs real API keys in `.env`, and takes
-several minutes (deliberately rate-limited to the same quota the app itself
-respects). See DPR.md §16 for the scoring methodology and target.
+Makes real Tavily + Gemini calls — needs real API keys in `.env` and Redis up.
+See DPR.md §12/§17 for the scoring methodology and the >=85% target.
 
 ```bash
 cd backend
-python -m eval.run_eval
+python -m eval.run_eval            # sized to today's remaining quota
+python -m eval.run_eval --reserve 6   # calls to leave untouched (default 6)
+python -m eval.run_eval --fresh       # ignore saved results, start over
 ```
 
-Prints a live per-prompt progress log and an aggregate score, and writes full
-per-prompt detail to `eval/results_<timestamp>.json`.
+Keyword coverage is measured on all 14 prompts; citation validity (LLM judge)
+only on a fixed sample of 4, because the free tier's daily quota is shared by
+generation and judging. Results accumulate in `eval/results.json` and finished
+prompts are skipped on the next invocation, so the full 14 completes across as
+many days as the quota needs.
 
 ## Project structure
 

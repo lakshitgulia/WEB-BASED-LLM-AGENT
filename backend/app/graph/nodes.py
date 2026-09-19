@@ -6,6 +6,7 @@ from app.services import (
     contextualization_service,
     embedding_service,
     keyword_extraction,
+    llm_client,
     llm_service,
     ranking_service,
     search_service,
@@ -24,6 +25,9 @@ def keyword_extraction_node(state: GraphState) -> dict:
 
 
 def web_search_node(state: GraphState) -> dict:
+    # Don't spend Tavily/embedding quota on a turn whose final answer can't
+    # be generated: refuse now if today's generation budget is already spent.
+    llm_client.ensure_generation_capacity()
     return {"raw_results": search_service.search(state["standalone_query"])}
 
 

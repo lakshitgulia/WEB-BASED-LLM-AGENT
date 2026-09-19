@@ -99,7 +99,6 @@ def get_session_factory():
 
 def ensure_session(
     session_id: str | None = None,
-    user_id: str | None = None,
     title: str | None = None,
     session_factory=None,
 ) -> str:
@@ -112,7 +111,7 @@ def ensure_session(
             existing = db.get(Session, session_id)
             if existing is not None:
                 return existing.session_id
-        row = Session(session_id=session_id or uuid.uuid4().hex, user_id=user_id, title=title)
+        row = Session(session_id=session_id or uuid.uuid4().hex, title=title)
         db.add(row)
         db.commit()
         return row.session_id
@@ -153,35 +152,41 @@ def append_message(
         return message.message_id
 
 
-def list_sessions(user_id: str | None = None, session_factory=None) -> list[dict]:
-    """List sessions (id, title, last-updated), newest-active first — DPR §9
-    `GET /sessions`. "Last-updated" is the latest message's timestamp when
-    the session has messages, falling back to creation time for a session
-    with none yet (e.g. one orphaned momentarily mid-request, before
-    delete_session_if_empty would clean it up on failure).
+def _summary(session: Session) -> dict:
+    """One session's sidebar row. "Last-updated" is the latest message's
+    timestamp when the session has messages, falling back to creation time
+    for one with none yet (e.g. orphaned momentarily mid-request, before
+    delete_session_if_empty would clean it up on failure). A rename never
+    touches it — only messages do.
+    """
+    updated_at = max((m.created_at for m in session.messages), default=session.created_at)
+    return {"session_id": session.session_id, "title": session.title or "New chat", "updated_at": updated_at}
+
+
+def list_sessions(session_factory=None) -> list[dict]:
+    """List all sessions (id, title, last-updated), newest-active first — DPR
+    §10 `GET /sessions`. No per-user filtering: there is no auth/user
+    identity in scope (DPR §1), so every session belongs to the one user.
     """
     factory = session_factory or get_session_factory()
     with factory() as db:
-        query = db.query(Session)
-        if user_id is not None:
-            query = query.filter(Session.user_id == user_id)
-        sessions = query.all()
-
-        def last_updated(session: Session) -> datetime:
-            if session.messages:
-                return max(m.created_at for m in session.messages)
-            return session.created_at
-
-        rows = [
-            {
-                "session_id": session.session_id,
-                "title": session.title or "New chat",
-                "updated_at": last_updated(session),
-            }
-            for session in sessions
-        ]
+        rows = [_summary(session) for session in db.query(Session).all()]
         rows.sort(key=lambda r: r["updated_at"], reverse=True)
         return rows
+
+
+def rename_session(session_id: str, title: str, session_factory=None) -> dict | None:
+    """Set a session's title (the sidebar's editable-title affordance) and
+    return its updated summary, or None if the session doesn't exist.
+    """
+    factory = session_factory or get_session_factory()
+    with factory() as db:
+        row = db.get(Session, session_id)
+        if row is None:
+            return None
+        row.title = title
+        db.commit()
+        return _summary(row)
 
 
 def get_history(session_id: str, session_factory=None) -> list[dict]:

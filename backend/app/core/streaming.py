@@ -1,9 +1,15 @@
 import json
+import logging
 from collections.abc import AsyncIterator
 
 from app.core.concurrency import abort_turn, begin_turn
+from app.core.rate_limiter import DailyQuotaExceeded
 from app.graph.pipeline import get_graph
 from app.schemas import ChatRequest, consulted_sources
+
+logger = logging.getLogger(__name__)
+
+GENERIC_ERROR_MESSAGE = "Something went wrong. Please try again."
 
 # Maps "this GraphState key just appeared" -> the status text the frontend
 # shows for that stage (see frontend/src/hooks/useChat.js). GraphState keys
@@ -18,6 +24,20 @@ _STATUS_FOR_KEY = [
 
 def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def _error_event(exc: Exception) -> str:
+    """What the client is allowed to know about a failed turn. A spent daily
+    quota is expected and actionable, so it gets its own code and a
+    user-readable message. Anything else is an internal failure: the client
+    gets only a generic message (raw provider/DB error text can leak
+    internals), and the full exception is logged server-side — and lands on
+    the failing node's run in LangSmith when tracing is on.
+    """
+    if isinstance(exc, DailyQuotaExceeded):
+        return _sse("error", {"code": "daily_quota_exhausted", "message": exc.user_message})
+    logger.error("chat stream failed", exc_info=exc)
+    return _sse("error", {"code": "internal_error", "message": GENERIC_ERROR_MESSAGE})
 
 
 async def stream_chat_turn(request: ChatRequest) -> AsyncIterator[str]:
@@ -36,7 +56,8 @@ async def stream_chat_turn(request: ChatRequest) -> AsyncIterator[str]:
     seen_keys: set[str] = set()
     final_state = None
     try:
-        async for state in get_graph().astream(
+        graph = await get_graph()
+        async for state in graph.astream(
             {"prompt": request.message, "session_id": session_id, "turn_id": turn_id},
             config={"configurable": {"thread_id": session_id}},
             stream_mode="values",
@@ -48,7 +69,7 @@ async def stream_chat_turn(request: ChatRequest) -> AsyncIterator[str]:
                     yield _sse("status", {"status": status_text})
     except Exception as exc:
         abort_turn(session_id, is_new_session)
-        yield _sse("error", {"message": str(exc)})
+        yield _error_event(exc)
         return
 
     yield _sse(

@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -82,20 +83,45 @@ class Settings(BaseSettings):
     # firsthand via repeated 429s this project ("limit: 100... FreeTier").
     EMBED_QUOTA_PER_MINUTE: int = 100
 
-    # Per-MINUTE pacing for generateContent. Still an unconfirmed placeholder
-    # — and, as of the 2026-09-17 live eval run, known to be the WRONG
-    # dimension for the binding constraint: Google's own 429 body reported
-    # quotaId "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
-    # quotaValue 20 for gemini-3.6-flash — a DAILY cap of 20 requests, which
-    # this per-minute limiter does nothing to prevent exhausting. No daily
-    # limiter exists yet (open Phase 7 item 8; see DPR §16).
-    GENERATION_QUOTA_PER_MINUTE: int = 15
+    # generateContent budget PER DAY, per Google Cloud project, per model.
+    # Real, observed limit for gemini-3.6-flash on the free tier: Google's
+    # own 429 body on 2026-09-17 named quotaId
+    # "GenerateRequestsPerDayPerProjectPerModel-FreeTier" with quotaValue 20
+    # (Google no longer publishes free-tier numbers, so this is the only
+    # trustworthy source). It replaces the earlier per-MINUTE placeholder,
+    # which paced the wrong dimension. Enforced by app/core/rate_limiter.py
+    # (consume_daily), counted per request incl. retries, reset at midnight
+    # Pacific Time. Keys from the SAME Google project share this budget;
+    # only keys from separate projects add capacity (DPR §6). Raise it if
+    # the project moves to a paid tier.
+    GENERATION_QUOTA_PER_DAY: int = 20
 
     # How long a Tavily search result stays cached in Redis, keyed by the
     # standalone query text (DPR §8).
     SEARCH_CACHE_TTL_SECONDS: int = 3600
 
 
+def _export_tracing_env(settings: Settings) -> None:
+    """LangChain/LangSmith read their tracing config from os.environ only, and
+    pydantic-settings does not put .env values there. Without this,
+    LANGCHAIN_TRACING_V2=true in .env silently traced nothing — the reason the
+    LangSmith project stayed empty (verified 2026-09-19). A variable already
+    set in the real environment wins, so it can still be overridden per run.
+    """
+    if not settings.LANGCHAIN_TRACING_V2:
+        return  # disabled is LangChain's default; nothing to export (or leak)
+    exported = {
+        "LANGCHAIN_TRACING_V2": "true",
+        "LANGCHAIN_PROJECT": settings.LANGCHAIN_PROJECT,
+        "LANGCHAIN_API_KEY": settings.LANGCHAIN_API_KEY,
+    }
+    for name, value in exported.items():
+        if value:
+            os.environ.setdefault(name, value)
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    _export_tracing_env(settings)
+    return settings

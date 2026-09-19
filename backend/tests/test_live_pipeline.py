@@ -15,12 +15,17 @@ def test_full_pipeline_runs_live_end_to_end():
     real APIs).
     """
     import asyncio
+    import uuid
 
-    from app.graph.pipeline import build_graph
+    from app.graph.pipeline import run
+    from app.memory import chat_log
 
-    graph = build_graph()
-    prompt = "What are the main applications of quantum computing?"
-    result = asyncio.run(graph.ainvoke({"prompt": prompt}))
+    session_id = chat_log.ensure_session(title="[live test]")
+    try:
+        prompt = "What are the main applications of quantum computing?"
+        result = asyncio.run(run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex))
+    finally:
+        chat_log.delete_session(session_id)
 
     assert result["keywords"]
     assert result["raw_results"]

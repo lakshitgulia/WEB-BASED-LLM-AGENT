@@ -65,7 +65,7 @@ async def test_stream_emits_status_events_in_pipeline_order_then_done(mocker):
 
 
 @pytest.mark.asyncio
-async def test_stream_emits_error_event_and_rolls_back_new_session_on_failure(mocker):
+async def test_stream_error_event_is_generic_logs_the_real_exception_and_rolls_back_new_session(mocker, caplog):
     mocker.patch("app.memory.chat_log.ensure_session", return_value="stream-session-id")
     delete_if_empty = mocker.patch("app.memory.chat_log.delete_session_if_empty")
 
@@ -80,5 +80,50 @@ async def test_stream_emits_error_event_and_rolls_back_new_session_on_failure(mo
     parsed = _parse_sse(events)
 
     assert parsed[-1][0] == "error"
-    assert "search API down" in parsed[-1][1]["message"]
+    # The client must never see raw provider/internal error text...
+    assert parsed[-1][1] == {"code": "internal_error", "message": "Something went wrong. Please try again."}
+    assert "search API down" not in "".join(events)
+    # ...but the full exception is still recorded server-side.
+    assert "search API down" in caplog.text
     delete_if_empty.assert_called_once_with("stream-session-id")
+
+
+@pytest.mark.asyncio
+async def test_stream_turns_a_graph_setup_failure_into_an_error_event_and_rolls_back(mocker):
+    """get_graph() now builds the (async) checkpointer on first use, so it can
+    fail — e.g. an unwired CHECKPOINTER_BACKEND. That must surface as an
+    `error` event plus the new-session rollback, not an unhandled exception
+    that kills the stream mid-response.
+    """
+    mocker.patch("app.memory.chat_log.ensure_session", return_value="stream-session-id")
+    delete_if_empty = mocker.patch("app.memory.chat_log.delete_session_if_empty")
+    mocker.patch("app.core.streaming.get_graph", side_effect=NotImplementedError("postgres not wired"))
+
+    events = [chunk async for chunk in stream_chat_turn(ChatRequest(message="hi"))]
+    parsed = _parse_sse(events)
+
+    assert parsed[-1][0] == "error"
+    delete_if_empty.assert_called_once_with("stream-session-id")
+
+
+@pytest.mark.asyncio
+async def test_stream_reports_a_spent_daily_quota_with_its_own_code_and_a_readable_message(mocker):
+    from app.core.rate_limiter import DailyQuotaExceeded
+
+    mocker.patch("app.memory.chat_log.ensure_session", return_value="stream-session-id")
+    delete_if_empty = mocker.patch("app.memory.chat_log.delete_session_if_empty")
+
+    class _QuotaGraph:
+        async def astream(self, *args, **kwargs):
+            raise DailyQuotaExceeded("generation", 20, 3600)
+            yield  # pragma: no cover
+
+    mocker.patch("app.core.streaming.get_graph", return_value=_QuotaGraph())
+
+    events = [chunk async for chunk in stream_chat_turn(ChatRequest(message="hi"))]
+    code_and_message = _parse_sse(events)[-1]
+
+    assert code_and_message[0] == "error"
+    assert code_and_message[1]["code"] == "daily_quota_exhausted"
+    assert "daily limit" in code_and_message[1]["message"] and "midnight Pacific" in code_and_message[1]["message"]
+    delete_if_empty.assert_called_once_with("stream-session-id")  # a refused turn leaves no empty session behind

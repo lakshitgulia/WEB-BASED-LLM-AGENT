@@ -1,47 +1,60 @@
-"""Answer-quality evaluation harness — DPR §12/§16.
+"""Answer-quality evaluation harness — DPR §12/§17.
 
 Runs a fixed set of real prompts through the LIVE pipeline (real Tavily
 search, real Gemini generation — no mocks) and scores two things:
 
-  (a) Keyword/topic coverage: for each keyword YAKE actually extracted
-      from that prompt's (contextualized) query, does the generated
-      answer substantively mention it? A keyword counts as covered if at
-      least half of its significant (len > 2) word tokens appear
-      case-insensitively in the answer text.
+  (a) Keyword/topic coverage — ALL prompts. For each keyword YAKE actually
+      extracted from the prompt's query, does the generated answer mention
+      it? A keyword counts as covered if at least half of its significant
+      (len > 2) word tokens appear case-insensitively in the answer.
+      Costs no LLM call beyond the generation itself. It is a LEXICAL check
+      (does the answer use the term), not a judgment that it was addressed
+      substantively; answer length is recorded alongside as a detail proxy.
 
-  (b) Citation validity: for every [n] citation marker in the answer, is
-      the sentence it's attached to actually supported by the retrieved
-      chunk it cites? Judged by a separate Gemini call per citation (an
-      LLM-as-judge pattern — the standard way to check semantic support
-      when a real ground-truth label doesn't exist), not by keyword
-      overlap, since "supported" is a semantic relationship a
-      string-overlap heuristic can't reliably tell apart from "merely
-      mentions similar words."
+  (b) Citation validity — a small fixed SAMPLE of prompts (JUDGED below).
+      Every sentence carrying [n] markers is judged, in ONE batched Gemini
+      call per prompt, against the union of the retrieved chunks from every
+      source that sentence cites. Judging a sentence against all of its
+      cited sources' chunks (not one chunk per marker) matters: an answer
+      built from a source's several chunks, or one sentence citing two
+      sources, is otherwise scored as unsupported by construction.
 
-Target: >=85% on both, aggregated across the whole prompt set (DPR §16).
+BUDGET: the free tier allows 20 generateContent calls/day (DPR §6) and every
+call here — generation and judging — draws on that same shared counter
+(app/core/rate_limiter.py). So the run is sized to the budget rather than
+fixed: judged prompts run first (2 calls each: generation + 1 batched
+judge), then the rest (1 call each), stopping when fewer than --reserve calls
+would remain. Results accumulate in eval/results.json across invocations, and
+finished prompts are skipped on the next run — the full 14 completes over as
+many days as the budget needs, never re-spending calls on finished prompts.
 
-Usage (from backend/, with a real .env — GOOGLE_API_KEY, TAVILY_API_KEY):
-    python -m eval.run_eval
-Writes eval/results_<timestamp>.json with full per-prompt detail alongside
-the printed summary, so the numbers below are reproducible, not asserted.
+Target: >=85% on both aggregates (DPR §17).
+
+Usage (from backend/, real .env with GOOGLE_API_KEY + TAVILY_API_KEY, Redis up):
+    python -m eval.run_eval [--reserve N] [--fresh]
 """
 
+import argparse
 import asyncio
 import json
 import re
 import sys
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pydantic import BaseModel, Field  # noqa: E402
 
+from app.config import get_settings  # noqa: E402
+from app.core.rate_limiter import DailyQuotaExceeded, daily_remaining  # noqa: E402
 from app.graph.pipeline import run  # noqa: E402
 from app.memory import chat_log  # noqa: E402
+from app.memory.checkpointer import close_checkpointer  # noqa: E402
 from app.services.llm_client import build_structured_llm, invoke_structured  # noqa: E402
 from app.services.text_utils import tokenize  # noqa: E402
+
+RESULTS_PATH = Path(__file__).parent / "results.json"
 
 TEST_PROMPTS = [
     "What are the health benefits of intermittent fasting?",
@@ -60,23 +73,36 @@ TEST_PROMPTS = [
     "What are the economic effects of remote work on cities?",
 ]
 
+# Indexes into TEST_PROMPTS that also get the LLM-judge citation check. Index 1
+# (JWST) is the prompt that scored citation validity 0.0 in the aborted
+# 2026-09-17 run, kept in the sample so that result can be diagnosed.
+JUDGED = {0, 1, 5, 11}
+
 _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+# A sentence ends at ./!/? followed by a capital, quote, bracket or digit — NOT
+# at "U.S. shores" or "10 a.m. to 7 p.m.", whose lowercase continuation would
+# otherwise split the sentence into judged fragments (seen 2026-09-19).
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])|\n+")
 
 
-class CitationJudgment(BaseModel):
-    supported: bool = Field(description="True only if the excerpt genuinely supports the claim.")
+class SentenceVerdict(BaseModel):
+    id: int = Field(description="The CLAIM number this verdict is for.")
+    supported: bool = Field(description="True only if the excerpts together genuinely support the whole claim.")
     reason: str = Field(description="One short sentence explaining the verdict.")
+
+
+class BatchJudgment(BaseModel):
+    verdicts: list[SentenceVerdict]
 
 
 _JUDGE_PROMPT = (
     "You are a strict fact-checking judge for a RAG system's citations.\n"
-    "Given a CLAIM (one sentence from a generated answer) and the EXCERPT it "
-    "was cited to, decide whether the EXCERPT actually supports the CLAIM. "
-    "supported=true only if the excerpt genuinely contains information "
-    "backing the claim — not merely related words or topic overlap.\n\n"
-    "CLAIM:\n{claim}\n\n"
-    "EXCERPT:\n{excerpt}\n"
+    "Below are numbered CLAIMS from a generated answer. Each is followed by the "
+    "EXCERPTS from every source it cites. For each claim decide whether the "
+    "excerpts, taken TOGETHER, genuinely support it — not merely share related "
+    "words or topic. supported=true only if the excerpts contain the information "
+    "the claim asserts. Return one verdict per claim, using the claim's number.\n\n"
+    "{items}"
 )
 
 
@@ -97,118 +123,148 @@ def keyword_coverage(keywords: list[str], answer: str) -> tuple[float, list[dict
     return score, details
 
 
-def _sentences_by_citation_index(answer: str) -> dict[int, str]:
-    """Map each citation index appearing in the answer to the sentence it
-    appears in (last sentence wins if an index is cited more than once —
-    good enough for a spot-check judge, not meant to be exhaustive).
+def cited_sentences(answer: str, citations, retrieved_chunks) -> list[dict]:
+    """Every sentence with [n] markers, plus the retrieved chunks of every
+    source it cites (deduplicated, in retrieval order). `structural_problem`
+    is set when a marker points at no citation, or a cited source has no
+    retrieved chunk — those can't be supported by construction, no judge needed.
     """
-    mapping: dict[int, str] = {}
-    for sentence in _SENTENCE_SPLIT_RE.split(answer):
-        for match in _CITATION_MARKER_RE.finditer(sentence):
-            for n in match.group(1).split(","):
-                mapping[int(n.strip())] = sentence.strip()
-    return mapping
-
-
-async def citation_validity(answer: str, citations, retrieved_chunks, judge_llm) -> tuple[float, list[dict]]:
-    sentence_by_index = _sentences_by_citation_index(answer)
-    details = []
-    for citation in citations:
-        chunk = next((c for c in retrieved_chunks if c.url == citation.url), None)
-        claim = sentence_by_index.get(citation.index, "(citation index not found in answer text)")
-        if chunk is None:
-            details.append(
-                {"index": citation.index, "url": citation.url, "supported": False, "reason": "no matching retrieved chunk found"}
-            )
+    url_by_index = {c.index: c.url for c in citations}
+    sentences = []
+    for sentence in (s.strip() for s in _SENTENCE_SPLIT_RE.split(answer)):
+        indexes = [int(n) for match in _CITATION_MARKER_RE.finditer(sentence) for n in match.group(1).split(",")]
+        if not indexes:
             continue
-        judgment = await asyncio.to_thread(
-            invoke_structured, judge_llm, _JUDGE_PROMPT.format(claim=claim, excerpt=chunk.text)
-        )
-        details.append(
-            {
-                "index": citation.index,
-                "url": citation.url,
-                "claim": claim,
-                "supported": judgment.supported,
-                "reason": judgment.reason,
-            }
-        )
-    score = sum(1 for d in details if d["supported"]) / len(details) if details else 1.0
-    return score, details
+        urls = [url_by_index[i] for i in indexes if i in url_by_index]
+        excerpts = [c.text for c in retrieved_chunks if c.url in urls]
+        problem = None
+        if len(urls) < len(indexes):
+            problem = "marker points at a citation that doesn't exist"
+        elif not excerpts:
+            problem = "cited source has no retrieved chunk"
+        sentences.append({"claim": sentence, "cited_indexes": indexes, "cited_urls": urls, "excerpts": excerpts, "structural_problem": problem})
+    return sentences
 
 
-async def evaluate_prompt(prompt: str, judge_llm) -> dict:
+def judge_sentences(sentences: list[dict], judge_llm) -> None:
+    """One batched judge call for every sentence that could be judged; fills
+    in `supported` and `reason` on each sentence dict.
+    """
+    judgeable = [s for s in sentences if not s["structural_problem"]]
+    for s in sentences:
+        if s["structural_problem"]:
+            s["supported"], s["reason"] = False, s["structural_problem"]
+    if not judgeable:
+        return
+    items = "\n\n".join(
+        f"CLAIM {n}: {s['claim']}\n" + "\n".join(f"  EXCERPT: {e}" for e in s["excerpts"])
+        for n, s in enumerate(judgeable, start=1)
+    )
+    verdicts = {v.id: v for v in invoke_structured(judge_llm, _JUDGE_PROMPT.format(items=items)).verdicts}
+    for n, s in enumerate(judgeable, start=1):
+        verdict = verdicts.get(n)
+        s["supported"] = bool(verdict and verdict.supported)
+        s["reason"] = verdict.reason if verdict else "judge returned no verdict for this claim"
+
+
+async def evaluate_prompt(prompt: str, judged: bool, judge_llm) -> dict:
     session_id = chat_log.ensure_session(title=f"[eval] {prompt[:50]}")
-    turn_id = uuid.uuid4().hex
     try:
-        state = await run(prompt, session_id=session_id, turn_id=turn_id)
-
-        kw_score, kw_details = keyword_coverage(state["keywords"], state["answer"])
-        cit_score, cit_details = await citation_validity(
-            state["answer"], state["citations"], state["retrieved_chunks"], judge_llm
-        )
+        state = await run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex)
     finally:
         # Eval turns are throwaway — don't leave them (or, when run() fails
         # mid-turn, an empty orphan row) in the real dev database.
         chat_log.delete_session(session_id)
 
-    return {
+    kw_score, kw_details = keyword_coverage(state["keywords"], state["answer"])
+    result = {
         "prompt": prompt,
-        "session_id": session_id,
         "keywords": state["keywords"],
         "answer": state["answer"],
+        "answer_words": len(state["answer"].split()),
         "num_citations": len(state["citations"]),
         "keyword_coverage_score": kw_score,
         "keyword_coverage_detail": kw_details,
-        "citation_validity_score": cit_score,
-        "citation_validity_detail": cit_details,
+        "retrieved_chunk_urls": [c.url for c in state["retrieved_chunks"]],
     }
-
-
-async def main():
-    judge_llm = build_structured_llm(CitationJudgment)
-
-    results = []
-    for i, prompt in enumerate(TEST_PROMPTS, start=1):
-        print(f"[{i}/{len(TEST_PROMPTS)}] running: {prompt}", flush=True)
-        try:
-            result = await evaluate_prompt(prompt, judge_llm)
-        except Exception as exc:
-            print(f"    FAILED: {exc!r}", flush=True)
-            result = {"prompt": prompt, "error": repr(exc)}
-        results.append(result)
-        kw = result.get("keyword_coverage_score")
-        cit = result.get("citation_validity_score")
-        print(f"    keyword_coverage={kw} citation_validity={cit}", flush=True)
-
-    scored = [r for r in results if "error" not in r]
-    failed = [r for r in results if "error" in r]
-
-    agg_keyword = sum(r["keyword_coverage_score"] for r in scored) / len(scored) if scored else 0.0
-    agg_citation = sum(r["citation_validity_score"] for r in scored) / len(scored) if scored else 0.0
-
-    print("\n" + "=" * 60)
-    print(f"Prompts run: {len(results)}  (scored: {len(scored)}, failed: {len(failed)})")
-    print(f"Aggregate keyword/topic coverage: {agg_keyword:.1%}  (target >=85%)")
-    print(f"Aggregate citation validity:      {agg_citation:.1%}  (target >=85%)")
-    print("=" * 60)
-
-    out_path = Path(__file__).parent / f"results_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
-    out_path.write_text(
-        json.dumps(
-            {
-                "aggregate_keyword_coverage": agg_keyword,
-                "aggregate_citation_validity": agg_citation,
-                "prompts_run": len(results),
-                "prompts_failed": len(failed),
-                "results": results,
-            },
-            indent=2,
-            default=str,
+    if judged:
+        sentences = cited_sentences(state["answer"], state["citations"], state["retrieved_chunks"])
+        judge_sentences(sentences, judge_llm)
+        result["citation_sentences"] = sentences
+        result["citation_validity_score"] = (
+            sum(s["supported"] for s in sentences) / len(sentences) if sentences else None
         )
-    )
-    print(f"Full detail written to {out_path}")
+    return result
+
+
+def _load(fresh: bool) -> dict:
+    if not fresh and RESULTS_PATH.exists():
+        return json.loads(RESULTS_PATH.read_text())
+    return {}
+
+
+def _save(results: dict) -> None:
+    RESULTS_PATH.write_text(json.dumps(results, indent=2))
+
+
+def _summarize(results: dict) -> None:
+    done = [r for r in results.values() if "error" not in r]
+    judged = [r for r in done if r.get("citation_validity_score") is not None]
+    print("\n" + "=" * 62)
+    print(f"Prompts completed: {len(done)}/{len(TEST_PROMPTS)}   (errors: {sum('error' in r for r in results.values())})")
+    if done:
+        agg_kw = sum(r["keyword_coverage_score"] for r in done) / len(done)
+        words = sum(r["answer_words"] for r in done) / len(done)
+        print(f"Keyword/topic coverage: {agg_kw:.1%} over {len(done)} prompts   (target >=85%)   mean answer length {words:.0f} words")
+    if judged:
+        sentences = [s for r in judged for s in r["citation_sentences"]]
+        supported = sum(s["supported"] for s in sentences)
+        print(f"Citation validity:      {supported / len(sentences):.1%} = {supported}/{len(sentences)} cited sentences over {len(judged)} judged prompts   (target >=85%)")
+    print("=" * 62)
+
+
+async def main(reserve: int, fresh: bool) -> None:
+    limit = get_settings().GENERATION_QUOTA_PER_DAY
+    results = _load(fresh)
+    judge_llm = build_structured_llm(BatchJudgment)
+
+    order = sorted(range(len(TEST_PROMPTS)), key=lambda i: (i not in JUDGED, i))  # judged sample first
+    pending = [i for i in order if "error" in results.get(TEST_PROMPTS[i], {"error": True})]
+    print(f"{len(TEST_PROMPTS) - len(pending)}/{len(TEST_PROMPTS)} prompts already done; today's remaining generation budget: "
+          f"{daily_remaining('generation', limit)}/{limit} (keeping {reserve} in reserve)")
+
+    try:
+        for i in pending:
+            prompt, judged = TEST_PROMPTS[i], i in JUDGED
+            cost = 2 if judged else 1
+            if daily_remaining("generation", limit) - cost < reserve:
+                print(f"Stopping before prompt {i + 1}: it needs {cost} call(s) and only "
+                      f"{daily_remaining('generation', limit)} remain today with {reserve} reserved. Re-run after the daily reset to finish.")
+                break
+            print(f"[{i + 1}/{len(TEST_PROMPTS)}] {'(judged) ' if judged else ''}{prompt}", flush=True)
+            try:
+                results[prompt] = await evaluate_prompt(prompt, judged, judge_llm)
+            except DailyQuotaExceeded as exc:
+                print(f"    DAILY QUOTA EXHAUSTED — stopping: {exc.user_message}")
+                break
+            except Exception as exc:
+                print(f"    FAILED: {exc!r}", flush=True)
+                results[prompt] = {"prompt": prompt, "error": repr(exc)}
+            _save(results)
+            r = results[prompt]
+            if "error" not in r:
+                print(f"    keyword_coverage={r['keyword_coverage_score']:.2f} words={r['answer_words']} "
+                      f"citation_validity={r.get('citation_validity_score')}", flush=True)
+    finally:
+        _save(results)
+        await close_checkpointer()
+    _summarize(results)
+    print(f"Full per-prompt detail: {RESULTS_PATH}")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--reserve", type=int, default=6, help="generation calls to leave untouched today for other live work (default 6)")
+    parser.add_argument("--fresh", action="store_true", help="ignore eval/results.json and start over")
+    args = parser.parse_args()
+    asyncio.run(main(args.reserve, args.fresh))

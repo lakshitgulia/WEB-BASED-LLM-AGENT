@@ -115,13 +115,12 @@ def test_pipeline_drops_irrelevant_results_before_embedding_and_maps_citations_t
     mocker.patch("app.services.llm_service._build_llm", return_value=FakeStructuredLLM())
     mocker.patch("app.memory.chat_log.append_message")  # chat_log has its own round-trip tests
 
+    from langgraph.checkpoint.memory import InMemorySaver
+
     from app.graph.pipeline import build_graph
 
-    # build_graph() with no explicit checkpointer falls back to the process-
-    # singleton get_checkpointer() (shared across the whole test session), so
-    # a unique thread_id avoids leaking state into/from unrelated tests.
     thread_id = f"test-thread-{uuid.uuid4().hex}"
-    graph = build_graph()
+    graph = build_graph(InMemorySaver())
     config = {"configurable": {"thread_id": thread_id}}
     result = asyncio.run(
         graph.ainvoke({"prompt": QUERY, "session_id": thread_id, "turn_id": "turn-1"}, config=config)

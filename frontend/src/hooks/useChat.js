@@ -1,5 +1,11 @@
 import { useCallback, useRef, useState } from "react";
-import { streamChat, listSessions as apiListSessions, getSessionHistory, deleteSession as apiDeleteSession } from "../api.js";
+import {
+  streamChat,
+  listSessions as apiListSessions,
+  getSessionHistory,
+  renameSession as apiRenameSession,
+  deleteSession as apiDeleteSession,
+} from "../api.js";
 
 function toDisplayCitations(citations) {
   return citations.map((c, i) => ({ index: c.index ?? i + 1, url: c.url, title: c.title }));
@@ -19,22 +25,32 @@ export default function useChat() {
   const [messages, setMessages] = useState([]);
   const [statusText, setStatusText] = useState(null);
   const [errorFor, setErrorFor] = useState(null); // the user text a failed turn should retry
+  const [errorMessage, setErrorMessage] = useState(null); // a specific, non-retryable server message (e.g. daily quota); null = the generic retry card
 
   const abortRef = useRef(null);
 
+  // Returns the fresh list (or null on failure) so callers can read a
+  // session's server-side title without a second request.
   const refreshSessions = useCallback(async () => {
     try {
-      const list = await apiListSessions();
-      setSessions(list.map((s) => ({ id: s.session_id, title: s.title, updatedAt: new Date(s.updated_at).getTime() })));
+      const list = (await apiListSessions()).map((s) => ({
+        id: s.session_id,
+        title: s.title,
+        updatedAt: new Date(s.updated_at).getTime(),
+      }));
+      setSessions(list);
+      return list;
     } catch {
       // Sidebar just stays as-is on a transient failure — not worth surfacing
       // as a chat error, since it doesn't block sending/reading messages.
+      return null;
     }
   }, []);
 
   const runTurn = useCallback(
     async (text) => {
       setErrorFor(null);
+      setErrorMessage(null);
       setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", content: text }]);
 
       const controller = new AbortController();
@@ -57,16 +73,17 @@ export default function useChat() {
           },
         ]);
 
+        if (!currentSessionId) setCurrentSessionId(response.session_id); // synchronously — a quick second message must continue THIS session
+        const list = await refreshSessions();
         if (!currentSessionId) {
-          setCurrentSessionId(response.session_id);
-          setCurrentTitle(text.length > 60 ? `${text.slice(0, 60)}...` : text);
+          setCurrentTitle(list?.find((session) => session.id === response.session_id)?.title ?? null); // the server names it, from the first message
         }
-        refreshSessions();
       } catch (err) {
         if (err.name === "AbortError") {
           // User-initiated stop — not a failure, no error card.
         } else {
           setErrorFor(text);
+          if (err.code === "daily_quota_exhausted") setErrorMessage(err.message);
         }
       } finally {
         setStatusText(null);
@@ -94,12 +111,14 @@ export default function useChat() {
     setMessages([]);
     setStatusText(null);
     setErrorFor(null);
+    setErrorMessage(null);
   }, []);
 
   const selectSession = useCallback(async (id) => {
     abortRef.current?.abort();
     setStatusText(null);
     setErrorFor(null);
+    setErrorMessage(null);
     const [history, list] = await Promise.all([getSessionHistory(id), apiListSessions()]);
     setMessages(
       history.map((m) => ({
@@ -123,12 +142,19 @@ export default function useChat() {
     [currentSessionId, newChat, refreshSessions]
   );
 
-  const rename = useCallback((title) => {
-    // Display-only for the current render — there is no PATCH /sessions/{id}
-    // endpoint (out of scope for this round; DPR.md notes it as a possible
-    // future addition), so this does not persist across reload/reselect.
-    setCurrentTitle(title);
-  }, []);
+  const rename = useCallback(
+    async (title) => {
+      if (!currentSessionId) return;
+      try {
+        const renamed = await apiRenameSession(currentSessionId, title);
+        setCurrentTitle(renamed.title);
+        refreshSessions();
+      } catch {
+        // Rename failed — the title just stays as it was.
+      }
+    },
+    [currentSessionId, refreshSessions]
+  );
 
   return {
     sessions,
@@ -137,6 +163,7 @@ export default function useChat() {
     messages,
     statusText,
     errorFor,
+    errorMessage,
     sendMessage: runTurn,
     stopGenerating,
     retry,

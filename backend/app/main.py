@@ -1,13 +1,33 @@
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.concurrency import run_batch, run_chat_turn
+from app.core.rate_limiter import DailyQuotaExceeded
 from app.core.streaming import stream_chat_turn
 from app.memory import chat_log
-from app.memory.checkpointer import get_checkpointer
-from app.schemas import ChatBatchRequest, ChatRequest, ChatResponse, MessageOut, SessionOut
+from app.memory.checkpointer import close_checkpointer, get_checkpointer
+from app.schemas import ChatBatchRequest, ChatRequest, ChatResponse, MessageOut, SessionOut, SessionRename
 
-app = FastAPI(title="Web-Grounded RAG Assistant")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    yield
+    await close_checkpointer()
+
+
+app = FastAPI(title="Web-Grounded RAG Assistant", lifespan=lifespan)
+
+
+@app.exception_handler(DailyQuotaExceeded)
+async def daily_quota_exceeded_handler(_request: Request, exc: DailyQuotaExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"code": "daily_quota_exhausted", "detail": exc.user_message},
+        headers={"Retry-After": str(int(exc.resets_in_seconds) + 1)},
+    )
 
 
 @app.get("/health")
@@ -39,6 +59,14 @@ async def list_sessions() -> list[dict]:
     return chat_log.list_sessions()
 
 
+@app.patch("/sessions/{session_id}", response_model=SessionOut)
+async def rename_session(session_id: str, body: SessionRename) -> dict:
+    renamed = chat_log.rename_session(session_id, body.title)
+    if renamed is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return renamed
+
+
 @app.get("/sessions/{session_id}/history", response_model=list[MessageOut])
 async def get_session_history(session_id: str) -> list[dict]:
     return chat_log.get_history(session_id)
@@ -46,6 +74,7 @@ async def get_session_history(session_id: str) -> list[dict]:
 
 @app.delete("/sessions/{session_id}")
 async def delete_session(session_id: str) -> dict:
-    get_checkpointer().delete_thread(session_id)
+    checkpointer = await get_checkpointer()
+    await checkpointer.adelete_thread(session_id)
     chat_log.delete_session(session_id)
     return {"status": "deleted", "session_id": session_id}

@@ -4,7 +4,7 @@ import LoadingMessage from "./LoadingMessage.jsx";
 import ErrorMessage from "./ErrorMessage.jsx";
 import EmptyState from "./EmptyState.jsx";
 
-export default function ChatThread({ messages, statusText, errorFor, onRetry, onPickSuggestion }) {
+export default function ChatThread({ messages, statusText, errorFor, errorMessage, onRetry, onPickSuggestion }) {
   const bottomRef = useRef(null);
 
   useEffect(() => {
@@ -32,7 +32,7 @@ export default function ChatThread({ messages, statusText, errorFor, onRetry, on
           )
         )}
         {statusText && <LoadingMessage statusText={statusText} />}
-        {errorFor && !statusText && <ErrorMessage onRetry={onRetry} />}
+        {errorFor && !statusText && <ErrorMessage message={errorMessage} onRetry={onRetry} />}
         <div ref={bottomRef} />
       </div>
     </div>

@@ -1,13 +1,8 @@
-import atexit
-from contextlib import ExitStack
-from functools import lru_cache
+import asyncio
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from app.config import get_settings
-
-_exit_stack = ExitStack()
-atexit.register(_exit_stack.close)
 
 # Every non-builtin type that ever ends up in GraphState (and therefore
 # gets checkpointed) must be listed here. Without this, the checkpointer's
@@ -30,23 +25,17 @@ def _build_serde():
     return JsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
 
 
-@lru_cache
-def get_checkpointer() -> BaseCheckpointSaver:
-    """Short-term (thread/session) memory backend for the graph, selected via
-    Settings.CHECKPOINTER_BACKEND (DPR §4.1):
+# One process-wide saver, created lazily on first use. It has to be created
+# INSIDE the running event loop (AsyncSqliteSaver captures
+# asyncio.get_running_loop() and owns an aiosqlite connection), which is why
+# this is an async accessor rather than an import-time/lru_cache constant.
+_checkpointer: BaseCheckpointSaver | None = None
+_sqlite_conn = None
+_init_lock = asyncio.Lock()
 
-    - "memory": InMemorySaver — dev default, resets on restart.
-    - "sqlite": SqliteSaver — the DPR's chosen durable backend
-      (langgraph-checkpoint-sqlite, already in requirements.txt).
-      KNOWN DEFECT (found in the Phase 7 reconciliation): SqliteSaver is a
-      SYNC saver, but every chat route drives the graph with the async
-      `ainvoke`/`astream`, so with this backend /chat, /chat/batch and
-      /chat/stream all fail with "The SqliteSaver does not support async
-      methods". Only "memory" works end to end today; AsyncSqliteSaver
-      (aiosqlite is already a transitive dependency) is the intended fix.
-    - "postgres": documented stub only, not wired — an accepted deviation
-      (DPR: SQLite is the durable backend), not a gap.
-    """
+
+async def _build_checkpointer() -> BaseCheckpointSaver:
+    global _sqlite_conn
     settings = get_settings()
     backend = settings.CHECKPOINTER_BACKEND
 
@@ -56,16 +45,14 @@ def get_checkpointer() -> BaseCheckpointSaver:
         return InMemorySaver(serde=_build_serde())
 
     if backend == "sqlite":
-        import sqlite3
+        import aiosqlite
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-        from langgraph.checkpoint.sqlite import SqliteSaver
-
-        # SqliteSaver.from_conn_string() doesn't accept a custom serde, so
-        # the connection is opened directly here and kept open for the
-        # process's lifetime (this saver must persist across every request).
-        conn = sqlite3.connect(settings.CHECKPOINTER_SQLITE_PATH, check_same_thread=False)
-        _exit_stack.callback(conn.close)
-        return SqliteSaver(conn, serde=_build_serde())
+        # AsyncSqliteSaver.from_conn_string() doesn't accept a custom serde,
+        # so the connection is opened directly and kept open for the
+        # process's lifetime (closed by close_checkpointer()).
+        _sqlite_conn = await aiosqlite.connect(settings.CHECKPOINTER_SQLITE_PATH)
+        return AsyncSqliteSaver(_sqlite_conn, serde=_build_serde())
 
     if backend == "postgres":
         raise NotImplementedError(
@@ -74,3 +61,37 @@ def get_checkpointer() -> BaseCheckpointSaver:
         )
 
     raise ValueError(f"Unknown CHECKPOINTER_BACKEND: {backend!r}")
+
+
+async def get_checkpointer() -> BaseCheckpointSaver:
+    """Short-term (thread/session) memory backend for the graph, selected via
+    Settings.CHECKPOINTER_BACKEND (DPR §4.1):
+
+    - "memory": InMemorySaver — dev default, resets on restart.
+    - "sqlite": AsyncSqliteSaver — the DPR's chosen durable backend
+      (langgraph-checkpoint-sqlite / aiosqlite). It must be the ASYNC saver:
+      every chat route drives the graph with `ainvoke`/`astream`, and the
+      sync SqliteSaver this used to return fails every one of them with
+      "The SqliteSaver does not support async methods"
+      (tests/test_checkpointer_sqlite.py is the regression guard).
+    - "postgres": documented stub only, not wired — an accepted deviation
+      (DPR: SQLite is the durable backend), not a gap.
+    """
+    global _checkpointer
+    if _checkpointer is None:
+        async with _init_lock:
+            if _checkpointer is None:
+                _checkpointer = await _build_checkpointer()
+    return _checkpointer
+
+
+async def close_checkpointer() -> None:
+    """Close the sqlite connection (if any) and forget the saver, so the
+    next get_checkpointer() builds a fresh one — used at app shutdown, and
+    by tests to simulate a process restart against the same sqlite file.
+    """
+    global _checkpointer, _sqlite_conn
+    if _sqlite_conn is not None:
+        await _sqlite_conn.close()
+        _sqlite_conn = None
+    _checkpointer = None

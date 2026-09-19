@@ -1,13 +1,16 @@
 import logging
 
+import pytest
+
 from app.memory.checkpointer import get_checkpointer
 from app.schemas import Citation
 from app.services.embedding_service import RetrievedChunk
 from app.services.search_service import SearchResult
 
 
-def test_custom_state_types_round_trip_without_unregistered_type_warning(caplog):
-    saver = get_checkpointer()
+@pytest.mark.asyncio
+async def test_custom_state_types_round_trip_without_unregistered_type_warning(caplog):
+    saver = await get_checkpointer()
     serde = saver.serde
 
     payload = {

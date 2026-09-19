@@ -194,12 +194,23 @@ def test_list_sessions_defaults_title_when_none_was_set():
     assert sessions[0]["title"] == "New chat"
 
 
-def test_list_sessions_filters_by_user_id():
+def test_rename_session_changes_the_title_but_not_the_last_updated_time_or_order():
     factory = _isolated_session_factory()
-    chat_log.ensure_session(user_id="alex", title="Alex's chat", session_factory=factory)
-    chat_log.ensure_session(user_id="sam", title="Sam's chat", session_factory=factory)
+    older = chat_log.ensure_session(title="Older chat", session_factory=factory)
+    chat_log.append_message(older, role="user", content="first", session_factory=factory)
+    newer = chat_log.ensure_session(title="Newer chat", session_factory=factory)
+    chat_log.append_message(newer, role="user", content="first", session_factory=factory)
+    before = {s["session_id"]: s["updated_at"] for s in chat_log.list_sessions(session_factory=factory)}
 
-    sessions = chat_log.list_sessions(user_id="alex", session_factory=factory)
+    renamed = chat_log.rename_session(older, "Renamed", session_factory=factory)
 
-    assert len(sessions) == 1
-    assert sessions[0]["title"] == "Alex's chat"
+    assert renamed["title"] == "Renamed"
+    assert renamed["updated_at"] == before[older]
+    listed = chat_log.list_sessions(session_factory=factory)
+    assert [s["session_id"] for s in listed] == [newer, older]  # a rename must not bump it to the top
+    assert {s["session_id"]: s["title"] for s in listed}[older] == "Renamed"
+
+
+def test_rename_session_returns_none_for_an_unknown_id():
+    factory = _isolated_session_factory()
+    assert chat_log.rename_session("does-not-exist", "x", session_factory=factory) is None

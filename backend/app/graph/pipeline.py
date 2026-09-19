@@ -14,7 +14,7 @@ from app.graph.state import GraphState
 from app.memory.checkpointer import get_checkpointer
 
 
-def build_graph(checkpointer=None):
+def build_graph(checkpointer):
     graph = StateGraph(GraphState)
     graph.add_node("query_contextualization", query_contextualization_node)
     graph.add_node("keyword_extraction", keyword_extraction_node)
@@ -35,21 +35,25 @@ def build_graph(checkpointer=None):
     graph.add_edge("citation_assembly", "persist_turn")
     graph.add_edge("persist_turn", END)
 
-    return graph.compile(checkpointer=checkpointer or get_checkpointer())
+    return graph.compile(checkpointer=checkpointer)
 
 
-_compiled_graph = None
+# (saver, compiled graph) — rebuilt if the process-wide saver is replaced
+# (close_checkpointer() then get_checkpointer()), so a compiled graph can
+# never keep pointing at a closed connection.
+_compiled: tuple | None = None
 
 
-def get_graph():
-    global _compiled_graph
-    if _compiled_graph is None:
-        _compiled_graph = build_graph()
-    return _compiled_graph
+async def get_graph():
+    global _compiled
+    saver = await get_checkpointer()
+    if _compiled is None or _compiled[0] is not saver:
+        _compiled = (saver, build_graph(saver))
+    return _compiled[1]
 
 
 async def run(prompt: str, session_id: str, turn_id: str) -> GraphState:
-    graph = get_graph()
+    graph = await get_graph()
     config = {"configurable": {"thread_id": session_id}}
     return await graph.ainvoke(
         {"prompt": prompt, "session_id": session_id, "turn_id": turn_id},

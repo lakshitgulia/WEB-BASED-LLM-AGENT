@@ -3,18 +3,12 @@ from langchain_google_genai._common import GoogleGenerativeAIError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 
-def extract_retry_delay_seconds(error: BaseException) -> float | None:
-    """Pull the server-specified retryDelay out of a Gemini 429's structured
-    error body — e.g. the RetryInfo entry
-    `{'@type': '...RetryInfo', 'retryDelay': '38s'}` we've seen firsthand in
-    this project's own 429s — rather than guessing from the message string.
-
-    langchain_google_genai wraps the underlying google.genai ClientError as
-    `GoogleGenerativeAIError(msg) from e`, so the structured `.details` dict
-    lives on the *cause*, not the exception tenacity actually sees; this
-    walks the __cause__ chain to find it. Returns None for anything without
-    one (network errors, timeouts, etc.), which the caller should treat as
-    "fall back to normal exponential backoff".
+def _iter_error_detail_items(error: BaseException):
+    """Yield every entry of a Gemini error's structured `details` list — e.g.
+    the RetryInfo / QuotaFailure entries of a 429 body. langchain_google_genai
+    wraps the underlying google.genai error as `... from e`, so the structured
+    `.details` dict lives on the *cause*, not the exception a caller sees;
+    this walks the __cause__ chain to find it.
     """
     seen: set[int] = set()
     current: BaseException | None = error
@@ -24,15 +18,42 @@ def extract_retry_delay_seconds(error: BaseException) -> float | None:
         if isinstance(details, dict):
             error_body = details.get("error", details)
             for item in error_body.get("details", []) or []:
-                if isinstance(item, dict) and str(item.get("@type", "")).endswith("RetryInfo"):
-                    delay = item.get("retryDelay")
-                    if isinstance(delay, str) and delay.endswith("s"):
-                        try:
-                            return float(delay[:-1])
-                        except ValueError:
-                            pass
+                if isinstance(item, dict):
+                    yield item
         current = current.__cause__
+
+
+def extract_retry_delay_seconds(error: BaseException) -> float | None:
+    """Pull the server-specified retryDelay out of a Gemini 429's structured
+    RetryInfo entry (e.g. `{'@type': '...RetryInfo', 'retryDelay': '38s'}`)
+    rather than guessing from the message string. Returns None for anything
+    without one (network errors, timeouts, etc.), which the caller should
+    treat as "fall back to normal exponential backoff".
+    """
+    for item in _iter_error_detail_items(error):
+        if str(item.get("@type", "")).endswith("RetryInfo"):
+            delay = item.get("retryDelay")
+            if isinstance(delay, str) and delay.endswith("s"):
+                try:
+                    return float(delay[:-1])
+                except ValueError:
+                    pass
     return None
+
+
+def is_daily_quota_error(error: BaseException) -> bool:
+    """True for a 429 whose QuotaFailure names a PER-DAY quota (e.g. quotaId
+    "GenerateRequestsPerDayPerProjectPerModel-FreeTier", seen live on
+    2026-09-17). Retrying one is pointless — the wait is hours, not the
+    seconds its RetryInfo claims — so callers surface it instead.
+    """
+    return any(
+        "PerDay" in str(violation.get("quotaId", ""))
+        for item in _iter_error_detail_items(error)
+        if str(item.get("@type", "")).endswith("QuotaFailure")
+        for violation in item.get("violations", []) or []
+        if isinstance(violation, dict)
+    )
 
 
 def _wait_for_gemini_retry_delay(retry_state):

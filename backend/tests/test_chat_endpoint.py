@@ -86,8 +86,8 @@ def test_get_session_history_returns_messages_and_citations(mocker):
 
 
 def test_delete_session_clears_checkpointer_thread_and_chat_log(mocker):
-    delete_thread = mocker.Mock()
-    mocker.patch("app.main.get_checkpointer", return_value=mocker.Mock(delete_thread=delete_thread))
+    delete_thread = mocker.AsyncMock()
+    mocker.patch("app.main.get_checkpointer", return_value=mocker.Mock(adelete_thread=delete_thread))
     delete_session = mocker.patch("app.memory.chat_log.delete_session")
 
     response = client.delete("/sessions/some-session")

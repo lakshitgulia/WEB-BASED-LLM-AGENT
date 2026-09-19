@@ -1,3 +1,10 @@
+import os
+
+# Tests run mocked pipelines; they must never upload traces even when the
+# developer's .env has LANGCHAIN_TRACING_V2=true. Set before anything imports
+# app.config (the settings loader exports .env tracing values, never overriding this).
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+
 import pytest
 
 
@@ -69,10 +76,30 @@ class FakeRedis:
         return True
 
     def set(self, name, value, **kwargs):
-        self._strings[name] = value
+        self._strings[name] = str(value)
         return True
+
+    def incr(self, name):
+        self._strings[name] = str(int(self._strings.get(name, 0)) + 1)
+        return int(self._strings[name])
+
+    def decr(self, name):
+        self._strings[name] = str(int(self._strings.get(name, 0)) - 1)
+        return int(self._strings[name])
 
 
 @pytest.fixture
 def fake_redis():
     return FakeRedis()
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_redis(mocker):
+    """No test may touch a real Redis (one may well be running on a dev
+    machine): the limiter's and the cache's default client accessors both
+    hand out a throwaway FakeRedis. Tests that pass their own `fake_redis`
+    explicitly are unaffected.
+    """
+    shared = FakeRedis()
+    mocker.patch("app.core.rate_limiter.get_redis_client", return_value=shared)
+    mocker.patch("app.core.cache.get_redis_client", return_value=shared)

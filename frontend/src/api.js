@@ -27,6 +27,11 @@ export function getSessionHistory(sessionId) {
   return request(`/sessions/${sessionId}/history`);
 }
 
+/** PATCH /sessions/{id} — SessionOut (the renamed session) */
+export function renameSession(sessionId, title) {
+  return request(`/sessions/${sessionId}`, { method: "PATCH", body: JSON.stringify({ title }) });
+}
+
 /** DELETE /sessions/{id} */
 export function deleteSession(sessionId) {
   return request(`/sessions/${sessionId}`, { method: "DELETE" });
@@ -40,9 +45,10 @@ export function deleteSession(sessionId) {
  *
  * Calls `onStatus(text)` for each real pipeline-stage event, resolves with
  * the final `{answer, citations, sources_consulted, session_id}` on the
- * `done` event, and throws on an `error` event, a non-OK response, or
- * `signal` abort (AbortError, same as before — callers distinguish a
- * user-initiated stop from a real failure by err.name).
+ * `done` event, and throws on an `error` event (an Error carrying the
+ * server's `code` and user-safe `message`), a non-OK response, or `signal`
+ * abort (AbortError — callers distinguish a user-initiated stop from a real
+ * failure by err.name).
  */
 export async function streamChat(message, sessionId, { signal, onStatus } = {}) {
   const res = await fetch(`${API_BASE}/chat/stream`, {
@@ -79,7 +85,7 @@ export async function streamChat(message, sessionId, { signal, onStatus } = {}) 
       if (eventType === "status") {
         onStatus?.(data.status);
       } else if (eventType === "error") {
-        throw new Error(data.message);
+        throw Object.assign(new Error(data.message), { code: data.code });
       } else if (eventType === "done") {
         return data;
       }

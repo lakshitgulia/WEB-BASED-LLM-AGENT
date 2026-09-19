@@ -13,6 +13,7 @@ export default function App() {
     messages,
     statusText,
     errorFor,
+    errorMessage,
     sendMessage,
     stopGenerating,
     retry,
@@ -70,6 +71,7 @@ export default function App() {
           messages={messages}
           statusText={statusText}
           errorFor={errorFor}
+          errorMessage={errorMessage}
           onRetry={retry}
           onPickSuggestion={handleSend}
         />

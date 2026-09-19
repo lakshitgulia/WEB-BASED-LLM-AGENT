@@ -1,6 +1,7 @@
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class Citation(BaseModel):
@@ -79,6 +80,10 @@ class SessionOut(BaseModel):
     session_id: str
     title: str
     updated_at: datetime
+
+
+class SessionRename(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
 class MessageOut(BaseModel):
