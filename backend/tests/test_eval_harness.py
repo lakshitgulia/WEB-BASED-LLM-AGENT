@@ -1,6 +1,11 @@
+import asyncio
+
+import pytest
+
 from app.schemas import Citation
 from app.services.embedding_service import RetrievedChunk
-from eval.run_eval import BatchJudgment, SentenceVerdict, cited_sentences, judge_sentences, keyword_coverage
+from eval import run_eval
+from eval.run_eval import TEST_PROMPTS, BatchJudgment, SentenceVerdict, cited_sentences, judge_sentences, keyword_coverage, pending_prompts
 
 CITATIONS = [
     Citation(index=1, url="https://a.example", title="A"),
@@ -81,3 +86,57 @@ def test_abbreviations_do_not_split_a_sentence_into_judged_fragments():
     answer = "Ships neared U.S. shores [1]. Eat from 10 a.m. to 7 p.m. and fast the rest [2]. Then it ended [1]."
     claims = [s["claim"] for s in cited_sentences(answer, CITATIONS, CHUNKS)]
     assert claims == ["Ships neared U.S. shores [1].", "Eat from 10 a.m. to 7 p.m. and fast the rest [2].", "Then it ended [1]."]
+
+
+def test_pending_prompts_orders_judged_first_and_reruns_only_what_needs_it():
+    done_judged = {"answer": "a", "citation_sentences": []}
+    done_kw_only = {"answer": "a"}
+    results = {TEST_PROMPTS[0]: done_judged, TEST_PROMPTS[1]: done_kw_only, TEST_PROMPTS[2]: {"error": "503"}}
+
+    sample = pending_prompts(results, judged={0, 5})
+    assert sample[:1] == [5]  # judged-but-never-run first
+    assert 0 not in sample and 1 not in sample  # finished (judged / not required to be judged): skipped
+    assert 2 in sample  # failed: retried
+
+    everything = pending_prompts(results, judged=set(range(len(TEST_PROMPTS))))
+    assert 1 in everything  # finished without the citation check, and every prompt must now have it
+    assert 0 not in everything
+
+
+@pytest.fixture
+def harness(mocker, tmp_path):
+    from app.services.gemini_key_pool import GeminiKeyPool
+
+    mocker.patch.object(run_eval, "RESULTS_PATH", tmp_path / "results.json")
+    mocker.patch.object(run_eval, "get_key_pool", return_value=GeminiKeyPool(["k"], per_key_daily_limit=1000))
+    mocker.patch.object(run_eval, "close_checkpointer")
+    mocker.patch.object(run_eval.asyncio, "sleep")  # no real cooldowns
+    return run_eval
+
+
+def test_the_harness_stops_after_three_failures_in_a_row_instead_of_burning_the_quota(harness, mocker):
+    evaluate = mocker.patch.object(harness, "evaluate_prompt", side_effect=RuntimeError("503 UNAVAILABLE"))
+
+    asyncio.run(harness.main(reserve=0, fresh=True, judge="all"))
+
+    assert evaluate.call_count == harness.MAX_CONSECUTIVE_FAILURES == 3  # not all 14
+
+
+def test_a_success_resets_the_failure_streak(harness, mocker):
+    ok = {"keyword_coverage_score": 1.0, "answer_words": 1, "citation_validity_score": 1.0, "citation_sentences": [{"supported": True}]}
+    outcomes = [RuntimeError("503"), RuntimeError("503"), ok, RuntimeError("503"), RuntimeError("503"), ok, RuntimeError("503"), RuntimeError("503"), RuntimeError("503")]
+    evaluate = mocker.patch.object(harness, "evaluate_prompt", side_effect=outcomes)
+
+    asyncio.run(harness.main(reserve=0, fresh=True, judge="all"))
+
+    assert evaluate.call_count == len(outcomes)  # only the final 3 in a row tripped it
+
+
+def test_a_failed_rerun_never_replaces_an_earlier_good_result(harness, mocker):
+    good = {"prompt": TEST_PROMPTS[2], "keyword_coverage_score": 0.9, "answer_words": 200}  # finished earlier, without judging
+    harness._save({TEST_PROMPTS[2]: good})
+    mocker.patch.object(harness, "evaluate_prompt", side_effect=RuntimeError("503"))
+
+    asyncio.run(harness.main(reserve=0, fresh=False, judge="all"))
+
+    assert harness._load(fresh=False)[TEST_PROMPTS[2]] == good

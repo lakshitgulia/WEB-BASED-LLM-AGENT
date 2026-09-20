@@ -11,7 +11,8 @@ search, real Gemini generation — no mocks) and scores two things:
       (does the answer use the term), not a judgment that it was addressed
       substantively; answer length is recorded alongside as a detail proxy.
 
-  (b) Citation validity — a small fixed SAMPLE of prompts (JUDGED below).
+  (b) Citation validity — a fixed SAMPLE of prompts (JUDGED below), or every
+      prompt with --judge all when the day's budget allows.
       Every sentence carrying [n] markers is judged, in ONE batched Gemini
       call per prompt, against the union of the retrieved chunks from every
       source that sentence cites. Judging a sentence against all of its
@@ -26,12 +27,13 @@ fixed: judged prompts run first (2 calls each: generation + 1 batched
 judge), then the rest (1 call each), stopping when fewer than --reserve calls
 would remain. Results accumulate in eval/results.json across invocations, and
 finished prompts are skipped on the next run — the full 14 completes over as
-many days as the budget needs, never re-spending calls on finished prompts.
+many days as the budget needs, never re-spending calls on finished prompts
+(except a prompt finished without judging, which --judge all re-runs once).
 
 Target: >=85% on both aggregates (DPR §17).
 
 Usage (from backend/, real .env with GOOGLE_API_KEY + TAVILY_API_KEY, Redis up):
-    python -m eval.run_eval [--reserve N] [--fresh]
+    python -m eval.run_eval [--reserve N] [--fresh] [--judge {sample,all}]
 """
 
 import argparse
@@ -55,6 +57,13 @@ from app.services.llm_client import build_structured_llm, invoke_structured  # n
 from app.services.text_utils import tokenize  # noqa: E402
 
 RESULTS_PATH = Path(__file__).parent / "results.json"
+
+# Circuit breaker: Google counts a request it answers with a 503 against the
+# daily quota, and a 503 never switches keys, so an outage plus a harness that
+# keeps feeding it prompts drains a key's whole day (all 20 units of one key
+# went on 10 failed prompts on 2026-09-20). Stop after a few failures in a row.
+MAX_CONSECUTIVE_FAILURES = 3
+FAILURE_COOLDOWN_SECONDS = 30
 
 TEST_PROMPTS = [
     "What are the health benefits of intermittent fasting?",
@@ -223,19 +232,31 @@ def _summarize(results: dict) -> None:
     print("=" * 62)
 
 
-async def main(reserve: int, fresh: bool) -> None:
+def pending_prompts(results: dict, judged: set[int]) -> list[int]:
+    """Indexes still to run, judged ones first: never run or failed, or (for a
+    prompt that should be judged) finished earlier without its citation check.
+    """
+    def needs_run(i: int) -> bool:
+        done = results.get(TEST_PROMPTS[i])
+        return not done or "error" in done or (i in judged and "citation_sentences" not in done)
+
+    return sorted((i for i in range(len(TEST_PROMPTS)) if needs_run(i)), key=lambda i: (i not in judged, i))
+
+
+async def main(reserve: int, fresh: bool, judge: str = "sample") -> None:
     pool = get_key_pool()
     results = _load(fresh)
     judge_llm = build_structured_llm(BatchJudgment)
 
-    order = sorted(range(len(TEST_PROMPTS)), key=lambda i: (i not in JUDGED, i))  # judged sample first
-    pending = [i for i in order if "error" in results.get(TEST_PROMPTS[i], {"error": True})]
+    judged_set = set(range(len(TEST_PROMPTS))) if judge == "all" else JUDGED
+    pending = pending_prompts(results, judged_set)
     print(f"{len(TEST_PROMPTS) - len(pending)}/{len(TEST_PROMPTS)} prompts already done; today's remaining generation budget: "
           f"{pool.remaining()}/{pool.capacity} (keeping {reserve} in reserve)")
 
+    consecutive_failures = 0
     try:
         for i in pending:
-            prompt, judged = TEST_PROMPTS[i], i in JUDGED
+            prompt, judged = TEST_PROMPTS[i], i in judged_set
             cost = 2 if judged else 1
             if pool.remaining() - cost < reserve:
                 print(f"Stopping before prompt {i + 1}: it needs {cost} call(s) and only "
@@ -249,12 +270,21 @@ async def main(reserve: int, fresh: bool) -> None:
                 break
             except Exception as exc:
                 print(f"    FAILED: {exc!r}", flush=True)
-                results[prompt] = {"prompt": prompt, "error": repr(exc)}
+                if "error" in results.get(prompt, {"error": True}):  # never replace an earlier good result with a failure
+                    results[prompt] = {"prompt": prompt, "error": repr(exc)}
+                consecutive_failures += 1
+                _save(results)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    print(f"Stopping: {consecutive_failures} prompts in a row failed, so Gemini looks unavailable. Google charges "
+                          "failed requests (e.g. 503s) to the daily quota, so carrying on would only burn it. Re-run later.")
+                    break
+                await asyncio.sleep(FAILURE_COOLDOWN_SECONDS)
+                continue
+            consecutive_failures = 0
             _save(results)
             r = results[prompt]
-            if "error" not in r:
-                print(f"    keyword_coverage={r['keyword_coverage_score']:.2f} words={r['answer_words']} "
-                      f"citation_validity={r.get('citation_validity_score')}", flush=True)
+            print(f"    keyword_coverage={r['keyword_coverage_score']:.2f} words={r['answer_words']} "
+                  f"citation_validity={r.get('citation_validity_score')}", flush=True)
     finally:
         _save(results)
         await close_checkpointer()
@@ -266,5 +296,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--reserve", type=int, default=6, help="generation calls to leave untouched today for other live work (default 6)")
     parser.add_argument("--fresh", action="store_true", help="ignore eval/results.json and start over")
+    parser.add_argument("--judge", choices=("sample", "all"), default="sample", help="citation-judge the fixed sample (default) or every prompt")
     args = parser.parse_args()
-    asyncio.run(main(args.reserve, args.fresh))
+    asyncio.run(main(args.reserve, args.fresh, args.judge))

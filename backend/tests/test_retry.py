@@ -128,3 +128,61 @@ def test_gemini_retry_retries_a_google_api_error_503(mocker):
 
     assert result == "ok"
     assert len(recorded_sleeps) == 1  # fell back to exponential backoff — a 503 carries no retryDelay
+
+
+def _overloaded_503():
+    from langchain_google_genai.chat_models import GoogleAPIError
+
+    return GoogleAPIError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."}})
+
+
+def test_a_persistent_503_is_attempted_twice_not_three_times_with_a_fixed_pause(mocker):
+    """Google charges every 503'd request to the daily quota, so the old 3
+    attempts per overloaded call cost 3 units; now one retry (2 attempts).
+    """
+    calls = []
+
+    @gemini_retry
+    def overloaded():
+        calls.append(1)
+        raise _overloaded_503()
+
+    sleeps = []
+    mocker.patch.object(overloaded.retry, "sleep", side_effect=sleeps.append)
+
+    with pytest.raises(type(_overloaded_503())):
+        overloaded()
+
+    assert len(calls) == 2
+    assert sleeps == [5]  # the fixed pause, not the 1s exponential floor
+
+
+def test_other_transient_errors_still_get_three_attempts(mocker):
+    calls = []
+
+    @gemini_retry
+    def flaky():
+        calls.append(1)
+        raise ConnectionError("network blip")
+
+    mocker.patch.object(flaky.retry, "sleep")
+
+    with pytest.raises(ConnectionError):
+        flaky()
+
+    assert len(calls) == 3
+
+
+def test_a_503_that_clears_on_the_retry_succeeds(mocker):
+    calls = []
+
+    @gemini_retry
+    def recovers():
+        calls.append(1)
+        if len(calls) == 1:
+            raise _overloaded_503()
+        return "ok"
+
+    mocker.patch.object(recovers.retry, "sleep")
+    assert recovers() == "ok"
+    assert len(calls) == 2

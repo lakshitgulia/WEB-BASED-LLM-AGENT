@@ -1,6 +1,7 @@
+from google.genai.errors import ServerError
 from langchain_core.exceptions import ModelError
 from langchain_google_genai._common import GoogleGenerativeAIError
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, wait_exponential
 
 
 def _iter_error_detail_items(error: BaseException):
@@ -56,12 +57,32 @@ def is_daily_quota_error(error: BaseException) -> bool:
     )
 
 
+_MAX_ATTEMPTS = 3
+
+# A 5xx ("503: this model is currently experiencing high demand") is retried
+# ONCE, not twice: Google charges every request it answers with a 503 against
+# the daily quota (observed 2026-09-20: 11 served + 9 such 503s exhausted a
+# key's 20/day), so each retry during an overload costs a real unit — three
+# attempts per overloaded call ate half of a key's day. Since a retry is now
+# worth a unit, it waits a fixed 5s rather than 1s to give the spike a
+# chance to pass.
+_MAX_ATTEMPTS_ON_SERVER_ERROR = 2
+_SERVER_ERROR_BACKOFF_SECONDS = 5
+
+
 def _wait_for_gemini_retry_delay(retry_state):
     exception = retry_state.outcome.exception()
     delay = extract_retry_delay_seconds(exception)
     if delay is not None:
         return delay
+    if isinstance(exception, ServerError):
+        return _SERVER_ERROR_BACKOFF_SECONDS
     return wait_exponential(multiplier=1, min=1, max=10)(retry_state)
+
+
+def _stop_retrying(retry_state) -> bool:
+    limit = _MAX_ATTEMPTS_ON_SERVER_ERROR if isinstance(retry_state.outcome.exception(), ServerError) else _MAX_ATTEMPTS
+    return retry_state.attempt_number >= limit
 
 
 def _is_retryable(error: BaseException) -> bool:
@@ -79,11 +100,12 @@ def _is_retryable(error: BaseException) -> bool:
 
 
 # Shared retry policy for Gemini calls (embedding + generation): wait
-# exactly the server-specified retryDelay for a 429, normal exponential
-# backoff for anything else retryable (network errors, timeouts).
+# exactly the server-specified retryDelay for a 429, a fixed pause for a 5xx
+# (which gets one retry, see above), normal exponential backoff for anything
+# else retryable (network errors, timeouts); up to 3 attempts otherwise.
 gemini_retry = retry(
     reraise=True,
-    stop=stop_after_attempt(3),
+    stop=_stop_retrying,
     wait=_wait_for_gemini_retry_delay,
     retry=retry_if_exception(_is_retryable),
 )

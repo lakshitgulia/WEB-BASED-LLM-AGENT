@@ -107,7 +107,8 @@ per call, so there is no retry storm, and a real outage is never masked by
 switching keys. Every call is counted in Redis per key, including retries —
 and including attempts Gemini answers with a 503 "high demand": Google
 charges those to the daily quota too (observed 2026-09-20), so an overloaded
-Gemini burns the budget through retries.
+Gemini burns the budget through retries — so a 503 is retried once (after a
+5s pause), not twice, while other transient errors get up to 3 attempts.
 
 When every key is spent the app refuses a turn it can't finish: `/chat` and
 `/chat/batch` return **HTTP 429** `{"code": "daily_quota_exhausted", "detail": ...}`
@@ -143,12 +144,15 @@ See DPR.md §12/§17 for the scoring methodology and the >=85% target.
 cd backend
 python -m eval.run_eval            # sized to today's remaining quota
 python -m eval.run_eval --reserve 6   # calls to leave untouched across all keys (default 6)
+python -m eval.run_eval --judge all   # citation-judge every prompt, not just the fixed sample of 4
 python -m eval.run_eval --fresh       # ignore saved results, start over
 ```
 
 Keyword coverage is measured on all 14 prompts; citation validity (LLM judge)
-only on a fixed sample of 4, because the free tier's daily quota is shared by
-generation and judging. Results accumulate in `eval/results.json` and finished
+only on a fixed sample of 4 by default (`--judge all` for every prompt), because
+the free tier's daily quota is shared by generation and judging. The run stops
+itself after 3 failed prompts in a row — Gemini charges failed (503) requests to
+the quota, so pressing on during an outage only burns it. Results accumulate in `eval/results.json` and finished
 prompts are skipped on the next invocation, so the full 14 completes across as
 many days as the quota needs.
 

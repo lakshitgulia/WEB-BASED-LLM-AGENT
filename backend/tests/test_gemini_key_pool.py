@@ -197,6 +197,26 @@ def test_a_503_is_reraised_untouched_does_not_switch_keys_and_IS_charged(pool):
     assert daily_remaining("generation:key-1", LIMIT) == LIMIT - 1
 
 
+def test_an_overloaded_call_now_costs_two_quota_units_not_three(mocker):
+    """The live failure of 2026-09-20: a single overloaded turn burned 3 of a
+    key's 20 daily calls (Google charges 503'd requests). Through the pool and
+    the app's real retry layer it is now 2 — the first attempt plus one retry.
+    """
+    big_pool = GeminiKeyPool(["primary-key", "secondary-key"], per_key_daily_limit=10)
+    api = _Api({"primary-key": _overloaded(), "secondary-key": "never"})
+
+    @gemini_retry
+    def guarded():
+        return big_pool.call(api)
+
+    mocker.patch.object(guarded.retry, "sleep")
+    with pytest.raises(type(_overloaded())):
+        guarded()
+
+    assert len(api.calls) == 2
+    assert big_pool.remaining() == 2 * 10 - 2  # two units spent, not three
+
+
 # --- accounting -------------------------------------------------------------------------
 
 
