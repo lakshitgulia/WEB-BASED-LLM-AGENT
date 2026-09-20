@@ -50,5 +50,15 @@ frontend/.stitch-reference/
 .mcp.json
 
 # Eval harness output (backend/eval/run_eval.py)
-backend/eval/*.log
 backend/eval/results*.json
+
+# Local tooling and session files — never committed
+CLAUDE.md
+CLAUDE.local.md
+.cursor/
+.aider*
+*.jsonl
+
+# Logs
+*.log
+nohup.out
