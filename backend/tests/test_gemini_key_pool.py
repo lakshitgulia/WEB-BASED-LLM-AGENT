@@ -117,6 +117,44 @@ def test_tenacity_does_not_retry_an_exhausted_pool(pool):
     assert len(api.calls) == 2  # one pass over the keys, total
 
 
+# --- three keys (any N) ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pool3():
+    return GeminiKeyPool(["k1", "k2", "k3"], per_key_daily_limit=LIMIT)
+
+
+def test_three_keys_key1_exhausted_then_key2_exhausted_then_key3_serves(pool3):
+    api = _Api({"k1": _quota_error(DAILY_429), "k2": _quota_error(DAILY_429), "k3": "answer"})
+
+    served = pool3.call(api)
+
+    assert served == Served("answer", "key-3")
+    assert api.calls == ["k1", "k2", "k3"]  # in order, each tried exactly once
+    assert (pool3.capacity, pool3.remaining()) == (3 * LIMIT, LIMIT - 1)  # 60 in production terms: 3 keys x per-key limit
+
+
+def test_three_keys_all_exhausted_fails_cleanly_after_one_attempt_each(pool3):
+    api = _Api({k: _quota_error(DAILY_429) for k in ("k1", "k2", "k3")})
+
+    with pytest.raises(DailyQuotaExceeded) as info:
+        pool3.call(api)
+
+    assert api.calls == ["k1", "k2", "k3"]
+    assert info.value.limit == 3 * LIMIT
+    assert pool3.remaining() == 0
+
+
+def test_three_keys_later_calls_skip_every_known_spent_key(pool3):
+    api = _Api({"k1": _quota_error(DAILY_429), "k2": _quota_error(DAILY_429), "k3": "answer"})
+    pool3.call(api)
+    api.calls.clear()
+
+    assert pool3.call(api).key_label == "key-3"
+    assert api.calls == ["k3"]
+
+
 # --- only a daily-quota 429 moves to the next key ------------------------------------------
 
 
@@ -223,6 +261,36 @@ def test_no_key_material_reaches_the_repr_the_logs_or_the_error_message(pool, ca
     everything = repr(pool) + info.value.user_message + caplog.text
     assert "primary-key" not in everything and "secondary-key" not in everything
     assert "key-1" in caplog.text  # ...but the fallback IS visible, by label
+
+
+def test_settings_pick_up_any_number_of_numbered_keys_in_numeric_order():
+    """Regression: the accessor once hardcoded GEMINI_API_KEY_2, so a third key
+    in .env was silently ignored and the pool stayed at 2 keys / 40 calls.
+    """
+    settings = Settings(_env_file=None, GOOGLE_API_KEY="p", GEMINI_API_KEY_10="k10", GEMINI_API_KEY_3="k3", GEMINI_API_KEY_2="k2", GEMINI_API_KEY_4="k4")
+    assert settings.gemini_api_keys == ["p", "k2", "k3", "k4", "k10"]  # numeric, not lexicographic (10 after 4)
+    assert GeminiKeyPool(settings.gemini_api_keys, per_key_daily_limit=20).capacity == 100
+
+
+def test_numbered_keys_are_read_from_the_real_environment_not_just_dotenv(monkeypatch):
+    """Docker's `env_file:` delivers .env as real environment variables."""
+    monkeypatch.setenv("GEMINI_API_KEY_2", "e2")
+    monkeypatch.setenv("GEMINI_API_KEY_3", "e3")
+    assert Settings(_env_file=None, GOOGLE_API_KEY="p").gemini_api_keys == ["p", "e2", "e3"]
+
+
+def test_numbered_keys_are_read_from_a_dotenv_file_and_the_environment_wins(tmp_path, monkeypatch):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("GOOGLE_API_KEY=p\nGEMINI_API_KEY_2=file2\nGEMINI_API_KEY_3=file3\nGROQ_API_KEY=unrelated\n")
+    assert Settings(_env_file=str(dotenv)).gemini_api_keys == ["p", "file2", "file3"]
+
+    monkeypatch.setenv("GEMINI_API_KEY_2", "env2")
+    assert Settings(_env_file=str(dotenv)).gemini_api_keys == ["p", "env2", "file3"]
+
+
+def test_blank_numbered_keys_and_unrelated_settings_are_ignored():
+    settings = Settings(_env_file=None, GOOGLE_API_KEY="p", GEMINI_API_KEY_2="", GEMINI_API_KEY_3="k3", GEMINI_API_KEY_X="nope", GROQ_API_KEY="unrelated")
+    assert settings.gemini_api_keys == ["p", "k3"]
 
 
 def test_settings_expose_the_keys_primary_first_and_skip_blanks():

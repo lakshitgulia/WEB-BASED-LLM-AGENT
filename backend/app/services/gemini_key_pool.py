@@ -68,7 +68,7 @@ class GeminiKeyPool:
     def __init__(self, keys: Sequence[str], per_key_daily_limit: int):
         unique = list(dict.fromkeys(k for k in keys if k))  # drop blanks and accidental duplicates, keep order
         if not unique:
-            raise RuntimeError("No Gemini API key configured: set GOOGLE_API_KEY (and optionally GEMINI_API_KEY_2).")
+            raise RuntimeError("No Gemini API key configured: set GOOGLE_API_KEY (and optionally GEMINI_API_KEY_2, GEMINI_API_KEY_3, ...).")
         self._keys = [(f"key-{i}", key) for i, key in enumerate(unique, start=1)]
         self._limit = per_key_daily_limit
 

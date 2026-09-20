@@ -1,9 +1,10 @@
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 # The real .env lives at the repo root (README.md: `cp ../.env.example
 # ../.env`), one level above backend/. A bare "env_file=.env" resolves
@@ -24,16 +25,55 @@ _REPO_ROOT_ENV = Path(__file__).resolve().parent.parent.parent / ".env"
 _ENV_FILE = (str(_REPO_ROOT_ENV), ".env")
 
 
+_NUMBERED_GEMINI_KEY = re.compile(r"gemini_api_key_(\d+)")
+
+
+class _NumberedGeminiKeys(PydanticBaseSettingsSource):
+    """Collects every GEMINI_API_KEY_<N> — from .env, the real environment
+    (how Docker's `env_file:` delivers them) and init kwargs — into
+    Settings.GEMINI_KEYS_BY_NUMBER, so the pool size is whatever is configured
+    rather than a fixed list of declared fields. The real environment beats
+    .env, as with every other setting.
+    """
+
+    def __init__(self, settings_cls, init_settings, env_settings, dotenv_settings):
+        super().__init__(settings_cls)
+        self._sources = (dotenv_settings, env_settings)
+        self._init_settings = init_settings
+
+    def get_field_value(self, field, field_name):  # required by the base class; __call__ does the work
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        merged: dict[str, str] = {}
+        for source in self._sources:
+            merged.update(source.env_vars)
+        merged.update({name.lower(): value for name, value in self._init_settings.init_kwargs.items()})
+        found = {int(m.group(1)): value for name, value in merged.items() if (m := _NUMBERED_GEMINI_KEY.fullmatch(name)) and value}
+        return {"GEMINI_KEYS_BY_NUMBER": found}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=_ENV_FILE, env_file_encoding="utf-8", extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):
+        return (
+            init_settings,
+            env_settings,
+            _NumberedGeminiKeys(settings_cls, init_settings, env_settings, dotenv_settings),
+            dotenv_settings,
+            file_secret_settings,
+        )
 
     # External API keys — optional at startup; required only when the
     # corresponding service is actually called.
     GOOGLE_API_KEY: Optional[str] = None
-    # Optional second Gemini key, ideally from a separate Google account/project
-    # (each project has its own daily cap). Read ONLY by
+    # Any number of extra Gemini keys as GEMINI_API_KEY_2, GEMINI_API_KEY_3, ...
+    # (each ideally from a separate Google account/project — each project has
+    # its own daily cap). Collected by _NumberedGeminiKeys above; read ONLY by
     # app/services/gemini_key_pool.py, via `gemini_api_keys` below.
-    GEMINI_API_KEY_2: Optional[str] = None
+    GEMINI_KEYS_BY_NUMBER: dict[int, str] = {}
     TAVILY_API_KEY: Optional[str] = None
     LANGCHAIN_API_KEY: Optional[str] = None
 
@@ -108,11 +148,12 @@ class Settings(BaseSettings):
 
     @property
     def gemini_api_keys(self) -> list[str]:
-        """The configured Gemini keys, primary first, blanks dropped. The
-        only way code outside the key pool should ever ask for them — and it
-        shouldn't: go through get_key_pool().
+        """The configured Gemini keys: GOOGLE_API_KEY first, then GEMINI_API_KEY_<N>
+        in ascending N, blanks dropped. The only way code outside the key pool
+        should ever ask for them — and it shouldn't: go through get_key_pool().
         """
-        return [key for key in (self.GOOGLE_API_KEY, self.GEMINI_API_KEY_2) if key]
+        numbered = [key for _, key in sorted(self.GEMINI_KEYS_BY_NUMBER.items())]
+        return [key for key in [self.GOOGLE_API_KEY, *numbered] if key]
 
 
 def _export_tracing_env(settings: Settings) -> None:

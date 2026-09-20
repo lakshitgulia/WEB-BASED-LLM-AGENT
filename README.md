@@ -99,9 +99,10 @@ Gemini's free tier allows a small number of `generateContent` calls per day
 (20 per model per Google Cloud project — `GENERATION_QUOTA_PER_DAY` in
 `.env`, default 20, applied **per key**). `app/services/gemini_key_pool.py`
 is the one place that chooses which key serves a call. Put a second key from a
-**separate Google account/project** in `GEMINI_API_KEY_2` (two keys from the
-same project share one cap) and the pool uses the primary until its daily
-quota is spent, then falls back to the second — each key tried at most once
+**separate Google account/project** in `GEMINI_API_KEY_2`, `GEMINI_API_KEY_3`, …
+(any number, read in numeric order; two keys from the same project share one
+cap) and the pool uses the primary until its daily quota is spent, then falls
+back to the next — each key tried at most once
 per call, so there is no retry storm, and a real outage is never masked by
 switching keys. Every call is counted in Redis per key, including retries —
 and including attempts Gemini answers with a 503 "high demand": Google
