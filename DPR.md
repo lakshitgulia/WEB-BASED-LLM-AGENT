@@ -1,18 +1,37 @@
 # Conversational Web-Grounded RAG Assistant
 
-*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v7 — removes GitHub Models, which was retired by GitHub on 2026-07-30, from the LLM gateway provider pool)*
+*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v10 — attachment handling now branches on whether a prompt was typed alongside the file: a prompt-present turn runs the sequential extract-then-classify flow from v9; a prompt-absent turn always fully extracts the attachment, searches the web on document-derived keywords only, and answers from web results alone, never the document — with the document usable only as an explicit, user-requested fallback if that web search fails)*
 
-> **Revision note (v7):** GitHub Models — listed since v3 as the optional fifth provider in the gateway's fallback tier (§6) — was fully retired by GitHub on 2026-07-30 and is no longer available to anyone. Removed from the provider pool, the reference router config, the tech stack table, and the external-credentials list; no other design changes. The gateway remains a genuine four-provider pool (two pooled Gemini keys, Groq, OpenRouter, Hugging Face), which was always the actual resilience-bearing set — GitHub Models was optional/extra, not load-bearing, so this does not weaken the design. All v6 content otherwise carries forward unchanged.
+> **Revision note (v10):** One structural change on top of v9, confirmed in conversation, not an audit finding.
+>
+> **The no-prompt attachment case is now fully specified**, closing the gap v9 left open ("what happens if there's an attachment but no typed question" was undefined territory in v9). It branches into two distinct flows depending on whether the user typed anything alongside the file:
+>
+> - **Prompt present** (unchanged from v9): extract → `intent_classify` reasons over extracted content + query → doc-only / web-only / both / ambiguous, per §20.2/§20.6.
+> - **Prompt absent** (new in v10): extract → `intent_classify` is **bypassed entirely** (there's no ambiguity for it to resolve — the outcome is fixed by the rule itself) → keywords are pulled from the extracted document content only (no query exists to contribute keywords) → web search runs on those keywords → **the final answer is built from web results only — the extracted document content is never passed to generation and never cited**, even though it was fully analyzed to produce the search keywords.
+>
+> **Web-search-failure handling is now unified across both flows.** Previously (v9) this only had a defined behavior in the prompt-present flow. As of v10, if Tavily fails or returns nothing usable in *either* flow, the system tells the user plainly that web search isn't working, and offers to answer from the document **only if the user explicitly asks** — never automatically, and never silently. In the no-prompt flow, this is the one case where the "document never enters the answer" rule relaxes: since there's otherwise nothing to answer from, an explicit user request is treated as sufficient reason to use the already-extracted document content.
+>
+> See §20.2 and §20.6 for full logic. All v9 content otherwise carries forward unchanged, including the sequential extract-then-classify design for the prompt-present case, and all v5-and-earlier scope decisions (multi-modal input in-scope; supervisor-agent layer and all guardrails work out-of-scope).
 
-> **Revision note (v6):** This revision incorporates findings from the first full Phase 7 reconciliation report (2026-09-19) against v5. It fixes real documentation drift v5 shipped with (missing endpoints/files in §10/§15, wrong cross-references, a dangling reference to a "standalone DPR_v3.md" that was never actually in the repo — §6 is now the single complete source), and records defects and open questions the audit surfaced that did not exist in any earlier version: an async/sqlite checkpointer defect that currently 500s every chat route under the Docker Compose config (§15), the real Gemini quota shape — 20 calls/day per project, not per-minute (§6) — and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15). None of this changes the v5 decisions on scope: multi-modal input remains in-scope via Docling-first/ColPali-fallback (§20), and a master/supervisor-agent layer and all guardrails work (full framework or narrow) remain explicitly out of scope (§21) — the audit confirmed zero drift into either forbidden area. All other sections carry forward from v5 unless noted below.
+> **Revision note (v9):** *(carried forward for history)* Attachment handling became a sequential extract-then-classify flow instead of parallel. The "ask, don't guess" rule split into two behaviors: ambiguous intent → silently answer from the document with a disclosure note; failed web search → tell the user plainly, only fall back to the document if asked. A local Ollama 3B model was confirmed as the absolute last-resort fallback for both the intent classifier and final generation.
+
+> **Revision note (v8):** *(carried forward for history)* Attachments no longer bypass web search by default. An LLM intent classifier decided, per query, whether an attachment-bearing prompt should be answered from the document alone, from live web search alone, or from both — originally running in parallel with extraction (superseded by v9's sequential design). A local Ollama tier was proposed as the absolute last resort.
+
+> **Revision note (v7):** GitHub Models — the optional fifth gateway provider since v3 — was retired by GitHub on 2026-07-30 and removed from the design. The gateway remains a genuine four-provider pool (two pooled Gemini keys, Groq, OpenRouter, Hugging Face).
+
+> **Revision note (v6):** Incorporated a full Phase 7 reconciliation (2026-09-19): fixed documentation drift (missing endpoints/files in §10/§15), recorded the async/sqlite checkpointer defect (§15), the real Gemini quota shape (§6), and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15).
 
 ## Executive Summary
 
 This project builds a **conversational, web-grounded question-answering system** — a Gemini-style assistant that, for any user prompt, extracts keywords, performs live web search, retrieves and ranks the most relevant results, chunks and embeds their content, retrieves the most relevant passages, and generates a grounded answer with explicit source citations. Unlike a static RAG system over a fixed document set, retrieval here happens **live against the open web on every query**, which is the core technical challenge and the main evaluation focus of this project.
 
-Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, 2 keys) + Groq + OpenRouter + Hugging Face** behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
+Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, 2 keys) + Groq + OpenRouter + Hugging Face**, with a **local Ollama 3B model as absolute last resort**, behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
 
-**New in v4:** uploaded PDFs/images are handled by a **Docling-first, ColPali-fallback** hybrid — both implemented as ordinary conditional nodes inside the *same* `StateGraph` already powering the text pipeline, not a separate agent framework.
+**Multi-modal input (v4/v5):** uploaded PDFs/images are handled by a **Docling-first, ColPali-fallback** hybrid — both implemented as ordinary conditional nodes inside the *same* `StateGraph` already powering the text pipeline, not a separate agent framework.
+
+**v9:** attachment extraction runs *before* the doc-vs-web decision, not alongside it; the intent classifier reasons over the extracted content, not just the query; ask-don't-guess split into ambiguous-intent vs. failed-search behaviors; Ollama 3B confirmed as the last-resort fallback for classifier and generation.
+
+**New in v10:** the no-prompt attachment case is now fully specified. An attachment with **no typed question** always fully extracts, searches the web using document-derived keywords only, and answers **strictly from web results** — the document itself is never used as answer source material in this flow. `intent_classify` is skipped entirely for this case, since the outcome is deterministic. Web-search failure handling is now the same rule in both the prompt-present and prompt-absent flows: tell the user plainly, fall back to the document only on explicit request.
 
 ## 1. Objective & Scope
 
@@ -31,37 +50,44 @@ Two capabilities are treated as first-class requirements rather than add-ons: **
 - Tracing/observability via LangSmith.
 - A production-style, one-command Docker Compose deployment.
 - Multi-provider LLM resilience: generation/contextualization survives any single provider being rate-limited or down (§6).
-- **New in v4/v5 — multi-modal input:** a user-attached PDF or image is parsed and answered from, using Docling for text-extractable documents and a local ColPali/ColQwen visual-retrieval fallback (paired with a vision-capable LLM) for scanned/chart-heavy documents. Full detail in §20.
+- **Multi-modal input:** a user-attached PDF or image is parsed using Docling for text-extractable documents and a local ColPali/ColQwen visual-retrieval fallback (paired with a vision-capable LLM) for scanned/chart-heavy documents. Full detail in §20.
+- **Sequential extraction-then-classify (v9):** when a query accompanies the attachment, an LLM intent classifier reasons over the extracted content plus the query to decide doc-only / web-search / both / ambiguous, with differentiated handling for ambiguous intent vs. an actually-failed web search. A local Ollama 3B model backs both the classifier's and the generator's absolute-last-resort tier. Full detail in §20.2, §20.6, §6.
+- **New in v10 — the no-prompt attachment flow:** an attachment with no accompanying query is always fully extracted, searched on document-derived keywords, and answered strictly from web results, bypassing the intent classifier entirely; web-search failure is handled identically across both the prompt-present and prompt-absent flows. Full detail in §20.2, §20.6.
 
 **Out of scope (deliberate, with reasoning — see §21 for full detail on the largest rejected additions)**
 
-- **A master/supervisor-agent orchestration layer** (e.g. `langgraph-supervisor`) wrapping the existing pipeline. Evaluated in detail and rejected: the `StateGraph` already dispatches to specialized nodes via conditional edges, which is functionally identical to what a supervisor agent provides, without adding a second orchestration layer, a new dependency, or non-deterministic LLM-based routing where a plain boolean check suffices. See §21.1.
-- **LLM guardrails of any kind** — a full framework (e.g. NeMo Guardrails, Guardrails AI) with content moderation/topic restriction/PII scrubbing, **and** any narrower/targeted guardrail such as prompt-injection delimiting. Explicit product decision: no guardrails work in this revision, full stop. See §21.3.
-- **Always-on cloud GPU hosting** for ColPali/ColQwen. Evaluated and rejected on cost grounds (~$100–250/month for continuous hosting, incompatible with the project's all-free-tier budget); local on-demand inference via Apple Silicon MPS is used instead, matching the "PDF/image upload only sometimes" traffic pattern. See §20.4 and §21.2.
+- **A master/supervisor-agent orchestration layer** (e.g. `langgraph-supervisor`) wrapping the existing pipeline. Rejected: the `StateGraph` already dispatches to specialized nodes via conditional edges — functionally identical to a supervisor agent, without a second orchestration layer, a new dependency, or non-deterministic LLM-based routing where a plain boolean/query-presence check suffices. See §21.1.
+- **LLM guardrails of any kind** — a full framework (e.g. NeMo Guardrails, Guardrails AI) with content moderation/topic restriction/PII scrubbing, **and** any narrower/targeted guardrail such as prompt-injection delimiting. Explicit product decision: no guardrails work in this revision. See §21.3. The ask-don't-guess and no-prompt-flow behaviors (§20.6) are reliability/accuracy logic, not guardrails, and do not reopen this decision.
+- **Always-on cloud GPU hosting** for ColPali/ColQwen. Rejected on cost grounds (~$100–250/month), incompatible with the project's all-free-tier budget; local on-demand inference via Apple Silicon MPS is used instead. See §20.4 and §21.2.
 - Fine-tuning any model.
 - Enterprise SSO/auth.
 
 ## 2. Problem Statement
 
-Unchanged from v3: general-purpose LLMs cannot reliably discuss recent or post-cutoff information, and raw search results are too noisy and voluminous to hand an LLM directly — hence the retrieval layer at the core of this project. Two further problems motivated this revision specifically: (a) depending on a single Gemini key is a single point of failure under concurrent traffic (addressed by §6), and (b) restricting the assistant to plain-text web content leaves a real, common class of user need — "read this PDF/image and answer from it" — entirely unaddressed (addressed by §20).
+General-purpose LLMs cannot reliably discuss recent or post-cutoff information, and raw search results are too noisy and voluminous to hand an LLM directly — hence the retrieval layer at the core of this project. Further problems motivating the design:
+
+- Depending on a single Gemini key is a single point of failure under concurrent traffic (addressed by §6).
+- Restricting the assistant to plain-text web content leaves "read this PDF/image and answer from it" unaddressed (addressed by §20).
+- Treating "attachment present" and "needs web search" as mutually exclusive misses cases where a question needs both the document and a live web check (addressed by §20.2, §20.6).
+- **New (v10):** an attachment with no typed question is a distinct case from an attachment with a question — the correct behavior (full extraction for keyword purposes, but web-only answers) is different enough from the prompt-present case that treating them identically would either under-use the document (no keywords for search) or over-use it (citing document content the user never actually asked about).
 
 ## 3. High-Level Architecture
 
 | # | Stage | What happens | Key technology |
 |---|---|---|---|
-| 1 | **Session intake** | Prompt attached to a `session_id`; prior turns loaded from persisted chat history. **New: also checks for an attached file.** | FastAPI, LangGraph checkpointer |
-| 1a | **Attachment routing** *(new)* | Conditional edge: no attachment → continue to step 2 (text pipeline); attachment present → route to `docling_extract` node (§20). | LangGraph conditional edge |
-| 2 | **Query contextualization** | Rewrites follow-up prompts into standalone queries using recent history. Routed through the LLM gateway (§6). | LLM Gateway → Gemini (tier `smart`) |
-| 3 | **Keyword extraction** | Standalone query reduced to key terms/phrases. | YAKE |
+| 1 | **Session intake** | Prompt attached to a `session_id`; prior turns loaded from persisted chat history. Also checks for an attached file. | FastAPI, LangGraph checkpointer |
+| 1a | **Attachment extraction & routing** *(updated v10)* | No attachment → continue to step 2 only. Attachment present → `docling_extract` (with ColPali fallback, §20) runs **first**, always. Then a query-presence check branches: **query present** → `intent_classify` reasons over extracted content + query (§20.2, §20.6). **query absent** → `intent_classify` is **bypassed**; keywords are extracted from the document content alone and fed straight into web search; the extracted content itself is excluded from generation. | LangGraph conditional edge + LLM intent classifier (prompt-present case only) |
+| 2 | **Query contextualization** | Rewrites follow-up prompts into standalone queries using recent history. | LLM Gateway → Gemini (tier `smart`) |
+| 3 | **Keyword extraction** | Query reduced to key terms/phrases; for attachment turns, also runs on extracted document content per §20.2/1a above. | YAKE |
 | 4 | **Web search** | Top 10 results (title, URL, snippet, full content) fetched. | Tavily Search API |
 | 5 | **Keyword-based ranking/filtering** | Results scored against extracted keywords; full ranked top-10 retained and returned to the client. | BM25 (`rank-bm25`) |
-| 6 | **Chunk + embed** | Truncated, capped, batch-embedded. Also the reconvergence point for text extracted via Docling (§20). | LangChain text splitters, Gemini Embeddings |
+| 6 | **Chunk + embed** | Truncated, capped, batch-embedded. Reconvergence point for Docling-extracted text **only when the document is a valid answer source for this turn** (prompt-present doc/both routes, or an explicit user-requested fallback after a failed search — §20.6). Never runs on document content in the no-prompt success path. | LangChain text splitters, Gemini Embeddings |
 | 7 | **Vector store + retrieve** | Per-turn Chroma collection, similarity search. | Chroma |
-| 8 | **Answer generation** | LLM gateway (§6) synthesizes a detailed, cited answer. | LLM Gateway |
+| 8 | **Answer generation** | LLM gateway (§6) synthesizes a detailed, cited answer, scoped to whichever source(s) this turn's routing decided are valid (§20.2, §20.6). | LLM Gateway |
 | 9 | **Citation assembly** | Chunk-level source metadata mapped to citation markers; returned alongside the top-10 list. | Custom post-processing |
-| 10 | **Persist turn** | User message, answer, references, and **which provider/model answered** appended to chat history. | SQLite + LangGraph checkpointer |
+| 10 | **Persist turn** | User message, answer, references, ingestion path, answer source, and which provider/model answered appended to chat history. | SQLite + LangGraph checkpointer |
 
-All of the above — including the new attachment-routing branch — are nodes and conditional edges inside **one `StateGraph`**, per §21.1's finding that a second orchestration layer adds nothing here.
+All of the above — including the v10 query-presence branch — are nodes and conditional edges inside **one `StateGraph`**, per §21.1.
 
 ## 4. Conversational Memory & Chat History Design
 
@@ -69,13 +95,13 @@ Unchanged from v2/v3.
 
 ## 5. Component-by-Component Design Notes
 
-Unchanged from v3. No prompt-injection delimiting or other guardrail logic is added in this revision — see §21.3 for why this was deliberately left out, not overlooked.
+Unchanged from v3. No prompt-injection delimiting or other guardrail logic is added in this revision — see §21.3.
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-**Correction (2026-09-19): there is no separate "DPR_v3.md" in the repository — this section is the single, complete, authoritative source for the gateway design. Any earlier reference implying a standalone file existed was a documentation error and is fixed here.** Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet. Full design:
+Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet.
 
-**Provider pool:** two Gemini keys (pooled — see quota note below), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. **GitHub Models was in this pool as an optional fifth provider through v6, but GitHub fully retired the service on 2026-07-30 — it no longer exists for anyone, new or existing. Removed from the design as of this revision; do not set up a GitHub token for this project.**
+**Provider pool:** two Gemini keys (pooled), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
 
 **Three routing layers:**
 - **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
@@ -90,8 +116,6 @@ model_list = [
     {"model_name": "fallback", "litellm_params": {"model": "openrouter/meta-llama/llama-3.3-70b-instruct:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
     {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
 ]
-# GitHub Models was previously a fifth optional entry here (github/gpt-4o-mini) — removed,
-# service retired 2026-07-30, see the provider pool note above.
 
 router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
                  fallbacks=[{"smart": ["fast", "fallback"]}, {"fast": ["fallback"]}],
@@ -99,71 +123,86 @@ router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2"
 ```
 
 - Embeddings remain a direct Gemini call, not gateway-routed.
-- Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified (nothing has been built yet).
+- Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified.
 
-**Real quota math (found 2026-09-19, live-tested):** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project** (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`) — not the 15/minute figure earlier drafts of this section assumed. Two keys only pool into ~40/day if each key comes from a **separate Google Cloud project** — two keys under the *same* project share one 20/day cap. Confirmed for this project: the two Gemini keys will come from **two separate Google accounts**, which each get their own default project — so pooling will genuinely yield ~40/day once both keys are added. **`config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter is based on the wrong unit (per-minute, not per-day) and needs a per-day limiter added before this matters in practice** — tracked as a Phase 7 item, not deferred to Phase 8, since the current single-key system is already hitting this cap today.
+**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Two keys pool into ~40/day since each comes from a separate Google Cloud project. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
 
-**Retry/rate-limiter ownership (open design question for Phase 8 kickoff, not yet decided):** the current `core/retry.py` and `core/rate_limiter.py` are written specifically around Gemini's exception types and a single global bucket. LiteLLM's `Router` has its own retry/cooldown/rpm-tpm tracking. These need to be reconciled — not simply stacked — before Phase 8 implementation starts, to avoid two retry policies fighting each other.
+**Local Ollama 3B — absolute last-resort fallback tier:** a locally-installed **Ollama 3B parameter model**, appended *behind* the entire cloud chain, for two call sites: the intent classifier (prompt-present turns only, §20.2) and the main answer-generation call.
+
+- **Generation order:** **Gemini → Groq → OpenRouter → Hugging Face**, then, only if all four fail, **Ollama (local, 3B)**.
+- **Intent-classifier order:** **Groq → OpenRouter → Hugging Face** (Gemini deliberately skipped to conserve daily quota), then **Ollama (local, 3B)**. **Note (v10):** this chain is only ever invoked on prompt-present attachment turns — the no-prompt flow never calls the classifier, so it never touches this chain either, slightly reducing real-world call volume against the Groq/OpenRouter/HF pool.
+- **Availability check:** runtime health check against the local Ollama daemon; silently skipped when absent — no error, no degraded-mode message.
+- **Why this matters for deployment:** this project deploys to environments without Ollama installed. It is intentionally **not** added to `model_list`/the `Router` config shipped in `docker-compose.yml` — a separate, optional code path checked ahead of the final "all providers failed" error. The deployed system behaves identically for every user regardless of whether they personally have Ollama.
+
+**Retry/rate-limiter ownership (open, Phase 8 kickoff):** `core/retry.py` and `core/rate_limiter.py` are Gemini-specific today; need reconciling with LiteLLM `Router`'s own retry/cooldown/rpm-tpm tracking before Phase 8 implementation starts.
 
 ## 7. Technology Stack
 
 | Layer | Library / Service | Role |
 |---|---|---|
-| Orchestration | `langchain`, `langgraph` | Pipeline definition, state management, conditional routing (text **and** multi-modal branches) |
+| Orchestration | `langchain`, `langgraph` | Pipeline definition, state management, conditional routing (text, multi-modal, and query-presence branches) |
 | LLM Gateway | `litellm` (`Router`) | Multi-provider routing/failover — Gemini, Groq, OpenRouter, Hugging Face |
 | LLM (text generation) | Gemini (`gemini-3.6-flash`) × 2, Groq, OpenRouter (`:free`), Hugging Face | Query contextualization, text answer synthesis |
-| **Document parsing** *(new)* | `docling` | CPU-local structured text/table extraction from PDFs, PPTX, and other documents |
-| **Visual retrieval** *(new)* | `colpali-engine` (ColPali / ColQwen), `torch==2.5.1` (pinned — MPS compatibility fix), Apple Silicon MPS | Late-interaction visual page-image retrieval for scanned/chart-heavy documents, run locally, on-demand |
-| **Vision generation** *(new)* | An OpenRouter free vision-capable model (exact model ID checked at build time — free vision listings rotate) | Reads ColPali-retrieved page images, generates the answer for visual-path queries |
 | Embeddings | `langchain-google-genai` → `gemini-embedding-001` | Vectorizing text chunks and queries — direct Gemini call |
 | Web search | `langchain-tavily` (Tavily) | Live top-10 web results |
-| Keyword extraction | `yake` | Extracting key terms |
+| Keyword extraction | `yake` | Extracting key terms from the query; from extracted document content when a query is present and web-routed (§20.2); from extracted document content **alone** when no query is present (§20.2, v10) |
 | Result ranking | `rank-bm25` | Scoring results/chunks against keywords |
-| Vector store | `chromadb` (`langchain-chroma`) | Per-turn ephemeral collections |
+| Vector store | `chromadb` (`langchain-chroma`) | Per-turn ephemeral collections — **never populated with document content in the no-prompt success path (v10)** |
+| Document parsing | `docling` | CPU-local structured text/table extraction — always runs on any attachment, regardless of query presence |
+| Visual retrieval | `colpali-engine` (ColPali / ColQwen), `torch==2.5.1` (pinned), Apple Silicon MPS | Late-interaction visual page-image retrieval for scanned/chart-heavy documents |
+| Vision generation | An OpenRouter free vision-capable model | Reads ColPali-retrieved page images, produces a text description feeding into keyword extraction / `intent_classify` as applicable |
+| Intent classifier | LLM call via the gateway (Groq → OpenRouter → HF → Ollama 3B, §6) | **Prompt-present attachment turns only (v10).** Reasons over extracted content + query. Decides document-only / web-search-only / both / ambiguous. Skipped entirely on prompt-absent turns. |
+| Local LLM fallback | `ollama` (Python client) + a locally-installed **3B-parameter Ollama model**, developer's machine only | Absolute last-resort fallback for the classifier and generation calls if the entire cloud chain fails. Runtime-detected, silently skipped when absent |
 | Chat history persistence | `langgraph-checkpoint-sqlite` | Short-term/session memory |
-| Application data | SQLite, `SQLAlchemy` | Sessions, messages, citations, `answered_by`, per-node pass/fail |
+| Application data | SQLite, `SQLAlchemy` | Sessions, messages, citations, `answered_by`, `ingested_via`, `answer_source`, `web_search_status` |
 | Caching / rate limiting | `redis`, `redis-py` | Search-result cache; sliding-window rate limiter |
-| Backend API | `FastAPI`, `uvicorn` | Async HTTP service, **now also accepts file uploads** |
+| Backend API | `FastAPI`, `uvicorn` | Async HTTP service, accepts file uploads |
 | Config & secrets | `pydantic-settings`, `python-dotenv` | Environment-based configuration |
 | Retries/backoff | `tenacity` | Resilient external API calls |
-| Observability | `LangSmith` | Tracing — every node, including the new Docling/ColPali branches |
-| Frontend | React 18, Vite, Tailwind CSS | Chat UI — **now needs a file-attach control, not yet designed in Stitch (open item, §16)** |
+| Observability | `LangSmith` | Tracing — every node, including which of the two v10 attachment flows a turn took |
+| Frontend | React 18, Vite, Tailwind CSS | Chat UI — needs a file-attach control (no-prompt-submit must be supported), not yet designed in Stitch (open item, §16) |
 | Testing | `pytest`, `pytest-asyncio`, `pytest-mock` | Unit/integration/graph tests |
 | Containerization | `Docker`, `docker-compose` | Reproducible environment |
 
-**Explicitly not added** (§21): `langgraph-supervisor`, any guardrails framework (NeMo Guardrails / Guardrails AI), any cloud GPU hosting service.
+**Explicitly not added** (§21): `langgraph-supervisor`, any guardrails framework, any cloud GPU hosting service.
 
 ## 8. External APIs & Credentials Required
 
-Gemini ×2, Groq, OpenRouter, Hugging Face, Tavily, LangSmith. **GitHub Models removed as of this revision — retired 2026-07-30, see §6.** No new external credential is required for multi-modal support — Docling and ColPali both run locally at no API cost; the vision-generation step reuses the existing OpenRouter key with a different (free, vision-capable) model ID.
+Gemini ×2, Groq, OpenRouter, Hugging Face, Tavily, LangSmith. GitHub Models removed (§v7 note). No new external credential is required for multi-modal support — Docling and ColPali run locally; vision-generation reuses the existing OpenRouter key with a free vision-capable model ID. No credential is required for the intent classifier or Ollama fallback — the classifier reuses existing Groq/OpenRouter/HF keys, and Ollama is a local daemon with no API key.
 
 ## 9. Data Storage Architecture
 
-Unchanged from v3, plus: the `messages` table also records which ingestion path handled a turn (`text` / `docling` / `colpali_vision`) alongside the existing `answered_by` provider field, so both dimensions are queryable independently in the evaluation harness (§17). **Known gap (found 2026-09-19):** there is no migration tool in the project (`create_all()` only) — adding these columns, and any future Phase 8/9 schema change, will not apply to an existing dev database or Docker volume. Adopting a lightweight migration approach (e.g. Alembic) is recommended before Phase 8/9 schema changes land, not after.
+Unchanged from v3, plus: the `messages` table records:
+- `ingested_via`: `text` / `docling` / `colpali_vision`
+- `answered_by`: which LLM provider generated the final answer
+- **`answer_source`** *(new v10)*: `document` / `web` / `both` / `web_only_no_doc` — the last value specifically marks the v10 no-prompt-flow outcome, distinguishing it from a prompt-present `web_only` decision made by the classifier
+- `web_search_status`: `ran` / `skipped_doc_only` / `failed` — unified across both flows as of v10
+
+**Known gap:** no migration tool in the project (`create_all()` only) — adding these columns will not apply to an existing dev database or Docker volume. Adopt a lightweight migration approach (e.g. Alembic) before Phase 8/9 schema changes land.
 
 ## 10. API Design
 
-**Correction (2026-09-19): this section was out of date — `/chat/stream` and the `sources_consulted` field, both already built and shipped in Phase 7, were missing.** Current actual endpoint list:
+Current endpoint list:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/chat` | `POST` | Single prompt → `{answer, citations, sources_consulted, session_id}` |
 | `/chat/batch` | `POST` | Multiple prompts, concurrent |
-| `/chat/stream` | `POST` (SSE) | **Built in Phase 7, not previously documented here.** Streams pipeline status events (Searching → Reading top results → Generating) then a final `done` event with the answer. This is the frontend's actual send path. |
-| `/sessions` | `GET` | Lists all sessions (built in Phase 7) |
+| `/chat/stream` | `POST` (SSE) | Streams pipeline status events (Extracting attachment → [Classifying intent, if a query was given] → Searching → Reading top results → Generating) then a final `done` event. Frontend's actual send path. |
+| `/sessions` | `GET` | Lists all sessions |
 | `/sessions/{id}/history` | `GET` | Full chat history for a session |
 | `/sessions/{id}` | `DELETE` | Clears a session |
 | `/health` | `GET` | Liveness/readiness |
 
-**Not yet decided (Phase 9 open item):** which route(s) accept a file attachment. `/chat` extended to multipart was the original plan, but the frontend's only real send path is `/chat/stream` (JSON) — this needs to be resolved before Phase 9 implementation starts, not assumed. Response would add `ingested_via: "text" | "docling" | "colpali_vision"` on whichever route(s) are chosen.
+**Not yet decided (Phase 9 open item):** which route(s) accept a file attachment, and whether the frontend must explicitly signal "no query text, file only" or whether an empty query string is sufficient. Response adds `ingested_via`, `answer_source`, and `web_search_status` (§9) on whichever route(s) are chosen.
 
 ## 11. Concurrency, Traffic Handling & Scalability
 
-Unchanged from v3. One addition specific to this revision: the ColPali/MPS path runs locally and is **not** designed for concurrent multi-user throughput — it is appropriate for the "occasional attachment" usage pattern this project actually has (§20.4), not for high-volume simultaneous visual-document traffic. If usage patterns change, this is the point where the always-on-cloud-GPU tradeoff from §21.2 would need to be revisited, not assumed away.
+Unchanged from v3. The ColPali/MPS path is not designed for concurrent multi-user throughput — appropriate for the "occasional attachment" pattern (§20.4), not high-volume simultaneous visual-document traffic.
 
 ## 12. Security & Configuration Management
 
-Unchanged from v3. No guardrail or prompt-injection mitigation is added in this revision — see §21.3.
+Unchanged from v3. No guardrail or prompt-injection mitigation added — see §21.3.
 
 ## 13. Testing Strategy
 
@@ -171,8 +210,12 @@ Unchanged from v3, plus:
 
 | Layer | Approach |
 |---|---|
-| **Docling extraction tests** *(new)* | Fixture PDFs (clean text, scanned/image-only, mixed) asserting the quality-check threshold correctly routes each to the text path or the ColPali fallback |
-| **ColPali retrieval tests** *(new)* | Mocked visual retrieval + vision-model response, asserting the graph correctly assembles a cited answer from page-image results |
+| **Docling extraction tests** | Fixture PDFs (clean text, scanned/image-only, mixed) asserting quality-check routing |
+| **ColPali retrieval tests** | Mocked visual retrieval + vision-model response, asserting cited answer assembly from page images |
+| **Intent classifier tests** | Fixture query + extracted content pairs, labeled doc-only / web-only / both / ambiguous, asserting correct routing and gateway-chain exercise on mocked failures |
+| **Ambiguous-intent tests** | Deliberately ambiguous fixture queries (prompt-present only), asserting silent doc-answer + disclosure note, no clarifying question |
+| **No-prompt attachment tests** *(new v10)* | Fixture attachments with an empty/whitespace-only query, asserting: `intent_classify` is never called, keywords are derived from extracted content alone, and the generated answer contains no document-sourced citations — only web ones |
+| **Unified web-search-failure tests** *(new v10)* | Mocked empty/erroring Tavily response run against **both** flows (prompt-present and prompt-absent), asserting identical behavior in both: a plain failure notice, and document fallback occurring only after an explicit follow-up request, never automatically |
 
 ## 14. Deployment Plan
 
@@ -180,19 +223,19 @@ Unchanged from v3.
 
 ## 15. Proposed Project Structure
 
-**Correction (2026-09-19): this tree was missing several files that already exist and shipped in Phase 7** (`core/streaming.py`, `eval/`, the Dockerfiles, `nginx.conf`). Fixed below, with Phase 8/9 additions still marked as planned, not yet present.
-
 ```
 websearch-rag/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py                    # Phase 9 (planned): will accept file uploads — route TBD, see §10
+│   │   ├── main.py                    # Phase 9 (planned): accepts file uploads — route TBD, see §10
 │   │   ├── config.py
-│   │   ├── schemas.py                 # Phase 9 (planned): + ingested_via field
+│   │   ├── schemas.py                 # Phase 9 (planned): + ingested_via, answer_source, web_search_status fields
 │   │   ├── graph/
-│   │   │   ├── state.py               # Phase 9 (planned): + attachment, docling_quality fields
-│   │   │   ├── nodes.py               # Phase 9 (planned): + docling_extract, colpali_retrieve, vision_generate
-│   │   │   └── pipeline.py            # Phase 9 (planned): + conditional edges for attachment routing
+│   │   │   ├── state.py               # Phase 9 (planned): + attachment, docling_quality, extracted_content, has_query, intent fields
+│   │   │   ├── nodes.py               # Phase 9 (planned): + docling_extract, colpali_retrieve, vision_generate,
+│   │   │   │                            intent_classify (prompt-present only, v10), keyword_only_web_route (prompt-absent, v10),
+│   │   │   │                            answer_from_doc_with_note (ambiguous case), report_search_failure (unified, v10)
+│   │   │   └── pipeline.py            # Phase 9 (planned): + query-presence conditional edge after extraction (v10)
 │   │   ├── services/
 │   │   │   ├── keyword_extraction.py
 │   │   │   ├── search_service.py
@@ -201,42 +244,44 @@ websearch-rag/
 │   │   │   ├── contextualization_service.py
 │   │   │   ├── llm_service.py
 │   │   │   ├── llm_client.py
-│   │   │   ├── docling_service.py     # PLANNED (Phase 9) — text/table extraction + quality check
-│   │   │   ├── colpali_service.py     # PLANNED (Phase 9) — local MPS visual retrieval
+│   │   │   ├── docling_service.py     # PLANNED (Phase 9)
+│   │   │   ├── colpali_service.py     # PLANNED (Phase 9)
+│   │   │   ├── intent_classifier_service.py  # PLANNED — only invoked when a query accompanies the attachment (v10)
 │   │   │   └── text_utils.py
-│   │   ├── llm_gateway/                # PLANNED (Phase 8) — not yet created
+│   │   ├── llm_gateway/                # PLANNED (Phase 8)
 │   │   │   ├── router_config.py
-│   │   │   └── tier_selector.py
+│   │   │   ├── tier_selector.py
+│   │   │   └── ollama_fallback.py      # PLANNED — runtime Ollama 3B availability check + call wrapper
 │   │   ├── memory/
-│   │   │   ├── checkpointer.py        # KNOWN DEFECT (2026-09-19): sync SqliteSaver used against an async graph — /chat, /chat/batch, /chat/stream all 500 under CHECKPOINTER_BACKEND=sqlite. Fix: AsyncSqliteSaver. Top Phase 7 priority.
-│   │   │   └── chat_log.py            # Phase 8/9 (planned): + ingested_via, answered_by columns — needs a migration tool (e.g. Alembic) first, see §9
+│   │   │   ├── checkpointer.py        # KNOWN DEFECT: sync SqliteSaver against an async graph — 500s under CHECKPOINTER_BACKEND=sqlite. Fix: AsyncSqliteSaver. Top Phase 7 priority.
+│   │   │   └── chat_log.py            # Phase 8/9 (planned): + ingested_via, answered_by, answer_source, web_search_status — needs a migration tool first, see §9
 │   │   └── core/
 │   │       ├── concurrency.py
 │   │       ├── cache.py
-│   │       ├── rate_limiter.py        # Gemini-specific today; reconcile with LiteLLM Router before Phase 8 (§6)
-│   │       ├── retry.py               # Gemini-specific today; reconcile with LiteLLM Router before Phase 8 (§6)
-│   │       └── streaming.py           # built in Phase 7 — was missing from this tree, now added
-│   ├── eval/                           # built in Phase 7 — was missing from this tree, now added
-│   │   └── run_eval.py                # 14-prompt keyword-coverage + LLM-judge harness; not yet completed a full run within the 20/day Gemini quota (§6) — needs reshaping (fewer judge calls) before it can finish in one day
+│   │       ├── rate_limiter.py        # Gemini-specific today; reconcile with LiteLLM Router before Phase 8
+│   │       ├── retry.py               # Gemini-specific today; reconcile with LiteLLM Router before Phase 8
+│   │       └── streaming.py
+│   ├── eval/
+│   │   └── run_eval.py                # 14-prompt keyword-coverage + LLM-judge harness
 │   ├── tests/
-│   ├── Dockerfile                      # built in Phase 7 — was missing from this tree, now added; not yet runtime-verified (no Docker installed as of 2026-09-19)
-│   └── requirements.txt               # Phase 8/9 (planned): + litellm, docling, colpali-engine, torch (version TBD — see torch/Python note below)
+│   ├── Dockerfile
+│   └── requirements.txt               # Phase 8/9 (planned): + litellm, docling, colpali-engine, torch (version TBD), ollama (Python client — optional/dev-only)
 ├── frontend/
 │   ├── src/
-│   │   ├── components/                # Phase 9 (planned): + file-attach control — blocked on a Stitch design pass, not yet done (spec-only-UI rule, §16)
+│   │   ├── components/                # Phase 9 (planned): + file-attach control supporting file-only (no-query) submission — blocked on a Stitch design pass, not yet done
 │   │   ├── App.jsx
 │   │   └── main.jsx
-│   ├── Dockerfile                      # built in Phase 7 — was missing from this tree, now added
-│   ├── nginx.conf                      # built in Phase 7 — was missing from this tree, now added; SSE-safe /api proxy
+│   ├── Dockerfile
+│   ├── nginx.conf
 │   ├── index.html
 │   └── package.json
-├── docker-compose.yml                  # authored, YAML-validated, not yet runtime-verified; also currently sets CHECKPOINTER_BACKEND=sqlite, which hits the checkpointer defect above — do not sign off Phase 7 docker-compose verification until that's fixed
+├── docker-compose.yml                  # currently sets CHECKPOINTER_BACKEND=sqlite, hits the checkpointer defect above — do not sign off Phase 7 docker-compose verification until that's fixed
 ├── .env.example
 ├── DPR.md
 └── README.md
 ```
 
-**Open note on Phase 9's `torch==2.5.1` pin:** verified 2026-09-19 that this version does not exist for Python 3.13, which the backend currently targets (venv and Dockerfile both `python:3.13-slim`). Also, ColPali's MPS backend requires Apple Silicon, which is unavailable inside the Linux Docker container `docker-compose` builds — so the multi-modal path cannot run inside the one-command stack as originally scoped. Both need a decision before Phase 9 implementation starts (likely: run ColPali as a host-side process rather than in-container, and pin its own isolated dependency set rather than the whole backend's). Not resolved in this revision — tracked here so it isn't rediscovered from scratch at Phase 9 kickoff.
+**Open note on Phase 9's `torch==2.5.1` pin:** does not exist for Python 3.13, which the backend currently targets. ColPali's MPS backend requires Apple Silicon, unavailable inside the Linux Docker container `docker-compose` builds — the multi-modal path cannot run inside the one-command stack as originally scoped. Likely resolution: run ColPali as a host-side process with its own isolated dependency set. Not resolved in this revision.
 
 ## 16. Development Roadmap & Current Status
 
@@ -249,16 +294,20 @@ websearch-rag/
 | 5 — UI design | 6-screen Stitch design | ✅ Complete |
 | 6 — Frontend implementation | React app wired to backend | 🟡 Built, known issues open |
 | 7 — Production hardening | Citation UI fixes, quality bar, sessions endpoint, streaming, orphaned-session fix, docker-compose | 🔵 In progress — **finish this before starting Phase 8/9** |
-| 8 — Multi-provider LLM gateway | LiteLLM Router, tier routing, LangSmith multi-provider verification | ⚪ Scoped, not started |
-| **9 — Multi-modal ingestion (this revision)** | `docling_extract`/`colpali_retrieve`/`vision_generate` nodes, attachment-upload endpoint, quality-check routing, `torch==2.5.1` pin, frontend file-attach UI (needs a Stitch design pass — not yet done) | ⚪ **Newly scoped, not started** |
+| 8 — Multi-provider LLM gateway | LiteLLM Router, tier routing, Ollama 3B last-resort wiring, LangSmith multi-provider verification | ⚪ Scoped, not started |
+| **9 — Multi-modal ingestion (updated v10)** | `docling_extract`/`colpali_retrieve`/`vision_generate` nodes, attachment-upload endpoint (must support file-only submission), quality-check routing, `torch==2.5.1` pin, frontend file-attach UI, sequential `intent_classify` for prompt-present turns, **plus (v10): query-presence branch that bypasses the classifier and routes prompt-absent attachments straight to document-derived-keyword web search with web-only answers, and a web-search-failure behavior unified across both flows** | ⚪ **Scoped, not started** |
 
-**Explicitly not a phase:** a supervisor-agent layer or a guardrails framework — both evaluated and intentionally excluded from the roadmap (§21).
+**Explicitly not a phase:** a supervisor-agent layer or a guardrails framework (§21).
 
 ## 17. Evaluation / Success Criteria
 
 Unchanged from v3, plus:
 
-- **Multi-modal routing accuracy *(new)*:** the Docling quality-check correctly routes text-extractable documents to the fast/cheap path and visual/scanned documents to the ColPali fallback, measured against a labeled fixture set (§13).
+- **Multi-modal routing accuracy:** Docling quality-check correctly routes text-extractable vs. visual/scanned documents (§13).
+- **Intent-classification accuracy:** `intent_classify`, reasoning over extracted content + query, correctly routes prompt-present attachment turns; correctly flags genuinely ambiguous queries.
+- **Ambiguous-intent correctness:** flagged-ambiguous fixtures get a document answer with the disclosure note, never a clarifying question.
+- **No-prompt-flow correctness *(new v10)*:** on attachment-only (no query) fixtures, the classifier is never invoked, search keywords are drawn solely from extracted content, and the final answer contains zero document citations — web citations only.
+- **Unified failure-handling correctness *(new v10)*:** a failed/empty web search produces the same plain-failure-notice behavior regardless of which flow triggered it, and document fallback occurs only after an explicit follow-up request in both cases.
 
 ## 18. Risks & Mitigations
 
@@ -266,89 +315,160 @@ Unchanged from v3's table, plus:
 
 | Risk | Mitigation |
 |---|---|
-| **Retrieved web content could contain an embedded instruction attempting to hijack the model (indirect prompt injection)** *(new, unmitigated)* | **No mitigation implemented in this revision** — a deliberate product decision to keep guardrails work of any kind out of scope for now (§21.3), not an oversight. Flagged here so the exposure is visible and can be revisited explicitly if the project's scope changes, rather than silently assumed handled. |
-| **ColPali/MPS path does not scale to concurrent multi-user visual-document traffic** *(new)* | Explicitly scoped for the project's actual "occasional attachment" usage pattern (§11); if traffic patterns change, this requires revisiting the always-on-GPU tradeoff in §21.2, not silently absorbing the load. |
+| Retrieved web content could contain an embedded instruction attempting to hijack the model (indirect prompt injection) *(unmitigated)* | Deliberately out of scope for now (§21.3), not an oversight. |
+| ColPali/MPS path does not scale to concurrent multi-user visual-document traffic | Scoped for the "occasional attachment" pattern (§11); revisit §21.2 if traffic changes. |
 | Fallback model answers lower quality than Gemini's under load | Per-provider answer-quality evaluation; `answered_by` logged |
 | Embeddings remain single-provider (Gemini-only) | Explicitly scoped out, tracked as an open gap |
 | Accidentally calling a paid OpenRouter model instead of `:free` | Router config hard-codes exact `:free` model IDs |
+| Ollama fallback silently absent in most deployments | Deliberate — runtime-detected, skipped without error when absent (§6) |
+| A user assumes an ambiguous-intent answer was web-checked when it was actually doc-only | Disclosure note always appended on that path (§20.6) |
+| A user's expected web check silently didn't happen because Tavily failed | Explicitly surfaced, never silently substituted (§20.6) |
+| **A no-prompt attachment with weak or garbled extraction (e.g. poor OCR, near-blank scan) yields poor search keywords and a low-quality web search** *(new v10, unmitigated)* | No specific handling defined yet — flagged as an open gap for Phase 9 design; likely needs a minimum-keyword-count check before attempting the web search, falling back to the failure-notice path (§20.6) if extraction yields too little to search on meaningfully. |
+| **A no-prompt attachment turn accidentally leaks document content into the answer via a shared Chroma collection or careless prompt construction** *(new v10, mitigated by design)* | The routing explicitly withholds document content from chunk/embed/Chroma in this flow (§3 step 6, §20.2) — this must be enforced structurally in `pipeline.py`, not just by convention, and is called out here so it's tested explicitly (§13) rather than assumed correct. |
 
 ## 19. Future Enhancements
 
 Unchanged from v3, plus:
 
 - Revisit the always-on-GPU decision (§21.2) if usage moves from occasional to sustained multi-user visual-document traffic.
-- Revisit the no-guardrails decision (§21.3) if the project scope expands to handle genuinely sensitive data, is exposed to untrusted/public users, or grading criteria specifically call for it — until then it remains explicitly out of scope.
+- Revisit the no-guardrails decision (§21.3) if scope expands to sensitive data, untrusted/public users, or grading criteria call for it.
+- Investigate whether the ColPali visual path should feed into the intent classifier / web-search merge the way the Docling-text path does — the DPR still does not fully specify this; known open gap.
+- **New (v10):** consider whether the no-prompt flow should let the user retroactively "promote" the document into the answer after the fact (beyond just the failed-search fallback case) — e.g. a follow-up like "actually, use the document too" on a turn that already answered web-only. Not decided; flagged for future design, not assumed.
 
-## 20. Multi-Modal Input Handling — Finalized Architecture
+## 20. Multi-Modal Input Handling — Finalized Architecture (v10)
 
-This supersedes v3's placeholder §20 ("not scheduled unless prioritized"). It is now designed and scoped as Phase 9 (§16).
+Designed and scoped as Phase 9 (§16). As of v10, attachment turns branch into two distinct flows depending on whether a query accompanied the file, and the web-search-failure rule is unified across both.
 
 ### 20.1 Design
 
 ```mermaid
 flowchart TD
-    IN["Incoming request"] --> TYPE{"Has a PDF/image attached?<br/>(conditional edge)"}
+    IN["User turn"] --> TYPE{"Attachment present?"}
 
-    TYPE -- "no — plain text query" --> P1["Existing pipeline:<br/>Tavily search → BM25 rank →<br/>chunk/embed → Chroma retrieve"]
-    P1 --> GEN["Answer generation node<br/>LLM Gateway (§6): Gemini / Groq / OpenRouter / HF"]
+    TYPE -- "no" --> P1["Existing pipeline:<br/>Tavily search -> BM25 rank -><br/>chunk/embed -> Chroma retrieve"]
+    P1 --> GEN["Generate (LLM Gateway:<br/>Gemini/Groq/OpenRouter/HF/Ollama 3B)"]
 
-    TYPE -- "yes" --> DOC["docling_extract node<br/>(CPU, local, free)"]
-    DOC --> Q{"Extraction quality check<br/>(conditional edge)"}
-    Q -- "good — normal text PDF/PPTX" --> CHUNK["Chunk + embed extracted text<br/>→ Chroma retrieve"]
-    CHUNK --> GEN
+    TYPE -- "yes" --> DOC["docling_extract<br/>(+ ColPali fallback if scanned) - always runs"]
+    DOC --> EXT["Extracted content"]
 
-    Q -- "poor — scanned / chart-heavy" --> P3["colpali_retrieve node<br/>(MPS, local) → relevant page images"]
-    P3 --> VGEN["vision_generate node<br/>OpenRouter free vision model"]
+    EXT --> HASQ{"Query text present?"}
 
-    GEN --> OUT["Final answer + citations"]
-    VGEN --> OUT
+    HASQ -- "yes" --> IC["intent_classify<br/>reasons over content + query"]
+    IC -- "doc / both" --> CHUNKDOC["Chunk + embed doc text -> Chroma"]
+    IC -- "web / both" --> KW1["Extract keywords: content + query"]
+    KW1 --> P1
+    IC -- "ambiguous" --> NOTE["Answer from doc silently + disclosure note"]
 
-    OUT --> LS["LangSmith trace + per-node pass/fail<br/>logged to chat log (ingested_via, answered_by)"]
+    HASQ -- "no (v10)" --> KW2["Extract keywords: content only<br/>(intent_classify bypassed)"]
+    KW2 --> WS["Web search on those keywords"]
+    WS --> GENWEB["Generate - web results only,<br/>document excluded from answer"]
+
+    CHUNKDOC --> GEN2["Generate - cites document"]
+    GEN2 --> OUT["Final answer + citations"]
+    GEN --> OUT
+    GENWEB --> OUT
+    NOTE --> OUT
+
+    P1 -. "Tavily fails/empty (unified v10)" .-> FAIL["Tell user web search failed;<br/>offer doc fallback ONLY if user explicitly asks"]
+    FAIL --> OUT
+
+    OUT --> LS["LangSmith trace: ingested_via,<br/>answered_by, answer_source, web_search_status"]
 ```
 
 ### 20.2 Routing logic
 
 ```python
-def route_document(file_bytes: bytes) -> str:
-    docling_result = run_docling(file_bytes)          # handles PDF, PPTX, and other doc types
+def handle_attachment(file_bytes: bytes, query: str | None) -> RouteDecision:
+    # Extraction always runs first, regardless of whether a query was typed.
+    docling_result = run_docling(file_bytes)
     avg_chars_per_page = len(docling_result.text) / max(docling_result.num_pages, 1)
     if avg_chars_per_page > MIN_CHARS_PER_PAGE_THRESHOLD:
-        return "path_text"     # trust Docling's extraction; joins the existing text pipeline at step 6
-    return "path_visual"       # fall through to ColPali
+        extracted_content = docling_result.text
+    else:
+        page_images = colpali_retrieve(file_bytes)
+        extracted_content = describe_with_vision_model(page_images)  # OpenRouter free vision model
+
+    if not query or not query.strip():
+        # v10: no-prompt flow. Deterministic outcome -- intent_classify is skipped entirely.
+        keywords = extract_keywords(extracted_content)          # document content only, no query to draw from
+        search_results = web_search(keywords)
+        if not search_results:
+            return RouteDecision(mode="failed", fallback="ask_user_for_doc_permission")
+        # Document content is NOT chunked/embedded/passed to generation here.
+        return RouteDecision(mode="web_only_no_doc", keywords=keywords, search_results=search_results)
+
+    # v9: prompt-present flow. Classifier reasons over extracted content + query.
+    decision = call_intent_classifier(query, extracted_content)   # Groq -> OpenRouter -> HF -> Ollama 3B, skips Gemini
+    if decision == "ambiguous":
+        return RouteDecision(mode="doc_only_silent_note", extracted_content=extracted_content)
+    if decision in ("web_only", "both"):
+        keywords = extract_keywords(extracted_content, query)     # v9: both sources
+        search_results = web_search(keywords)
+        if not search_results:
+            return RouteDecision(mode="failed", fallback="ask_user_for_doc_permission")
+    return RouteDecision(mode=decision, extracted_content=extracted_content,
+                          keywords=keywords if decision != "doc_only" else None,
+                          search_results=search_results if decision != "doc_only" else None)
 ```
 
-Both branches are plain conditional edges added to the existing `pipeline.py` `StateGraph` — no new orchestration framework, per §21.1.
+`docling_extract` (and its ColPali fallback) always runs whenever there's an attachment, regardless of query presence — extraction is cheap and local, and the no-prompt flow genuinely needs its output for keywords even though the flow's *answer* never uses it. The only place query presence changes the *architecture*, not just the outcome, is that `intent_classify` is a real LLM call on prompt-present turns and is **never invoked at all** on prompt-absent turns — this is a call-count and latency saving, not just a logical shortcut.
 
 ### 20.3 Why Docling first
 
-Most uploaded PDFs (reports, articles, slide exports) are genuinely text-extractable; Docling handles these for free, on CPU, in a fraction of a second per page. Reserving the slower, heavier ColPali path only for documents that actually need visual understanding (scanned pages, chart-heavy slides, complex layouts) keeps the common case fast and the expensive case rare — matching the project's actual "PDF/image uploads happen only sometimes" usage pattern.
+Unchanged from v9 — most uploaded PDFs are genuinely text-extractable; Docling handles these for free, on CPU, in a fraction of a second per page. ColPali is reserved for documents that actually need visual understanding.
 
 ### 20.4 Why local MPS, not a cloud GPU
 
-Evaluated in detail (§21.2): always-on cloud GPU hosting for ColPali runs roughly $100–250/month depending on GPU tier — incompatible with this project's all-free-tier budget. Because usage is occasional rather than sustained, running ColPali locally on the developer's Mac via Apple Silicon MPS (with `torch==2.5.1` pinned — `torch 2.6.0` has a documented MPS compatibility bug with ColQwen) is free and fits the actual traffic pattern. This does not scale to high-concurrency visual-document traffic (§11, §18) — a deliberate, documented tradeoff, not an oversight.
+Unchanged from v9 — see §21.2 for the cost evaluation. `torch==2.5.1` is pinned for MPS compatibility with ColQwen.
 
 ### 20.5 What generates the final answer
 
-ColPali only retrieves the relevant page images — it does not generate an answer. The retrieved images are passed to a **vision-capable model via the existing OpenRouter free tier** (not Gemini, per the project's stated preference to avoid a Gemini-specific dependency for this path), which reads them and produces the cited answer. The exact free vision model ID is checked at build time since OpenRouter's free-model listings rotate.
+ColPali only retrieves relevant page images; a vision-capable OpenRouter model reads them and produces a text description. That description is treated exactly like Docling-extracted text for everything downstream — it feeds `intent_classify` (prompt-present) or keyword extraction (prompt-absent, v10), and is subject to the same document-content-exclusion rule in the no-prompt success path.
+
+### 20.6 Intent classifier, the two attachment flows, and unified failure handling *(rewritten v10)*
+
+**Two flows, split on query presence, not on attachment type:**
+
+1. **Prompt present** — `intent_classify` runs (Groq → OpenRouter → HF → Ollama 3B, Gemini deliberately skipped to conserve quota), reasoning over both the extracted content and the typed query. It returns `doc_only` / `web_only` / `both` / `ambiguous`.
+   - **`ambiguous`** → the system does **not** ask a clarifying question. It silently answers from the document (cheapest, needs nothing further) and appends: *"web search wasn't available right now, so I answered from your document."*
+   - **`web_only` / `both`** → keyword extraction runs on extracted content **and** query; web search follows.
+
+2. **Prompt absent (v10)** — `intent_classify` is **bypassed entirely**; there is no ambiguity for it to resolve, since the outcome is fixed by the rule itself.
+   - Extraction still runs in full (Docling/ColPali), because the document is the *only* source of search keywords when there's no query.
+   - Keywords come from extracted content alone.
+   - Web search runs on those keywords.
+   - **The final answer is built strictly from web results — the extracted document content is never passed to generation and never cited**, even though it was fully analyzed to produce the search keywords.
+
+**Web-search failure — one rule, applied identically in both flows (v10):** if Tavily errors out or returns nothing usable, the system does **not** silently fall back to the document in either flow. It tells the user plainly that web search isn't working right now.
+   - In the **prompt-present** flow, the document is already a legitimate answer source in some branches (`doc_only`, `both`), so offering it is a small step.
+   - In the **prompt-absent** flow, this is the *one* case where the "document never enters the answer" rule relaxes — since the alternative is giving the user nothing at all, an explicit user request ("yes, answer from the document") is treated as sufficient grounds to use the already-extracted content. This is the only path in the no-prompt flow where document content can reach generation, and it only happens on explicit request, never automatically.
+
+The distinction that governs both rules: silence (answering without asking) is acceptable when the *question* was unclear — nothing was actually broken, so a quiet best-effort answer plus a disclosure note is honest and low-friction. Silence is not acceptable when a *service* failed — something was actually broken, and the user deserves to know their expected web-grounded answer didn't happen, rather than unknowingly receiving a substitute they didn't ask for.
+
+Every outcome is logged (`answer_source`: `document` / `web` / `both` / `web_only_no_doc`; `web_search_status`: `ran` / `skipped_doc_only` / `failed`) and traced in LangSmith, visible in the eval harness (§13, §17) as distinct outcome categories.
+
+**Not a guardrail:** this remains reliability/hallucination-avoidance logic — it changes what the system does when it lacks sufficient information, has no question to reason about, or a dependency fails. It does not reopen §21.3's decision to keep guardrails work out of scope. No content moderation, topic restriction, PII scrubbing, or prompt-injection delimiting was added.
 
 ## 21. Rejected / Deferred Approaches — Documented Decisions
 
-This section exists so that alternatives seriously considered during design — and *not* built — are on record with their reasoning, not silently absent. This was reviewed explicitly during design and is treated as part of the DPR, not a gap.
+This section exists so that alternatives seriously considered during design — and *not* built — are on record with their reasoning, not silently absent.
 
 ### 21.1 A master/supervisor-agent orchestration layer — rejected
 
-Considered: wrapping the pipeline's three ingestion paths (text / Docling / ColPali) in a formal multi-agent Supervisor architecture (e.g. `langgraph-supervisor`), with a "master agent" dispatching to "worker agents" and a separate monitoring agent.
+Considered: wrapping the pipeline's ingestion paths (text / Docling / ColPali) in a formal multi-agent Supervisor architecture (e.g. `langgraph-supervisor`), with a "master agent" dispatching to "worker agents."
 
-Rejected because: the existing `StateGraph` already performs this exact function. A conditional edge *is* a dispatch decision; each node already is a specialized, single-purpose unit; LangSmith already traces every node automatically. Adding a Supervisor-agent abstraction on top of a graph that already routes conditionally would add a second orchestration layer describing what the first one already does, a new library dependency, and non-deterministic LLM-based routing in place of decisions that are already plain boolean checks (has attachment? did Docling extraction meet the quality threshold?) — strictly worse for cost, latency, determinism, and testability than the conditional edges already in use. See §3 and §20.1 for the resulting design, and the reasoning captured in-conversation on 2026-09-19.
+Rejected because: the existing `StateGraph` already performs this exact function. A conditional edge *is* a dispatch decision — including the v10 query-presence branch, which is a plain boolean check, not a reason to add agent-based routing. Each node is already a specialized, single-purpose unit; LangSmith already traces every node automatically. See §3 and §20.1 for the resulting design.
 
 ### 21.2 Always-on cloud GPU hosting for ColPali — rejected
 
-Considered: renting a persistent GPU instance (RunPod/Vast.ai) to run ColPali/ColQwen as a continuously available service.
+Considered: renting a persistent GPU instance (RunPod/Vast.ai) to run ColPali/ColQwen continuously.
 
-Rejected on cost grounds: ~$0.34/hr for an RTX 4090-class GPU (~$250/month always-on), or roughly $100–180/month even for a smaller/older card — a real recurring cost incompatible with this project's all-free-tier budget, and not justified by the project's actual "occasional attachment" traffic pattern. Local MPS inference (§20.4) was adopted instead. A serverless, pay-per-second GPU option was identified as a viable *future* middle ground if usage ever becomes sustained rather than occasional (§19), but was not pursued for this revision since it still requires ongoing spend the project doesn't currently need.
+Rejected on cost grounds: ~$0.34/hr for an RTX 4090-class GPU (~$250/month always-on), or roughly $100–180/month even for a smaller card — incompatible with the all-free-tier budget, and not justified by the "occasional attachment" traffic pattern. Local MPS inference (§20.4) was adopted instead. A serverless, pay-per-second GPU option was identified as a viable *future* middle ground if usage becomes sustained (§19), not pursued for this revision.
 
 ### 21.3 LLM guardrails — no guardrails work in scope, of any size
 
-Considered: (a) a full guardrails framework (e.g. NeMo Guardrails, Guardrails AI) for content moderation, topic restriction, and PII scrubbing, and (b) a narrower, targeted mitigation for one specific attack surface (indirect prompt injection via retrieved web content — untrusted text delimiting in the generation prompt).
+Considered: (a) a full guardrails framework for content moderation, topic restriction, and PII scrubbing, and (b) a narrower mitigation for indirect prompt injection via retrieved web content.
 
-**Decision: neither is in scope for this revision.** This was an explicit product call, not a technical judgment that (b) was unnecessary — it was evaluated as cheap and relevant, but the decision was made to keep guardrails work of any scope out of the project for now. The identified exposure (an embedded instruction in a fetched webpage could attempt to steer the model) is left unmitigated and recorded as an open, known risk (§18) rather than silently handled. If this decision changes later, §19 is where to pick it back up.
+**Decision: neither is in scope for this revision.** An explicit product call, not a technical judgment that (b) was unnecessary. The identified exposure is left unmitigated and recorded as an open, known risk (§18). If this decision changes later, §19 is where to pick it back up.
+
+**Note (v10, unchanged from v8/v9):** the ambiguous-intent behavior, the no-prompt web-only flow, and the unified web-search-failure handling (§20.6) are not a reversal of this decision. They govern what the system does when it lacks sufficient information, has no query to reason about, or a dependency fails — reliability behaviors, not content moderation, topic restriction, PII scrubbing, or prompt-injection delimiting. That risk remains open and unmitigated exactly as before.
