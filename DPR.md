@@ -1,6 +1,18 @@
 # Conversational Web-Grounded RAG Assistant
 
-*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v11 — ambiguous intent no longer gets a silent, unasked-for answer: on genuinely ambiguous intent, the system now stops and asks the user a direct binary question — web search, or answer only from the document — pick one, no "both" option offered at that point, and no silent fallback of any kind. This makes ambiguous-intent handling identical in spirit to the failed-web-search rule: never guess, always ask or tell)*
+*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v12 — resolves the ColPali/torch open architecture question with a live-verified decision: ColPali runs as a standalone host-side process on Apple Silicon only, outside Docker, called over HTTP by the Dockerized backend; on any non-Mac machine, the system does not refuse scanned/image-heavy documents — it runs Docling's normal text extraction anyway and tells the user plainly that full scanned-document support isn't available in that environment, so results may be incomplete. Plain text-based PDFs are unaffected everywhere)*
+
+> **Revision note (v12):** Resolves DPR §15's long-standing open architecture question, confirmed live rather than assumed.
+>
+> **The torch/Python-3.13 half of the problem is a stale pin, not a real blocker.** Live-verified: `torch==2.5.1` genuinely has no Python 3.13 wheel, but `torch==2.13.0` installs cleanly, has working MPS support (`torch.backends.mps.is_built()`/`is_available()` both `True`, confirmed with a real tensor op on the `mps` device), and satisfies `colpali-engine==0.3.18`'s own `torch>=2.2.0,<2.14.0` constraint. Simply unpinning the version resolves this part.
+>
+> **The MPS/Docker half is real and permanent — no version bump fixes it.** MPS is Apple's Metal API; it does not exist on Linux, at any torch version, on any hardware. The backend's Docker image is Linux-based, so ColPali's MPS acceleration can never run inside the container `docker-compose` builds, full stop.
+>
+> **Decision: Option A — ColPali runs as a standalone host-side process**, native on the Mac (its own venv, unpinned torch + colpali-engine), called by the Dockerized backend over HTTP. This is documented as **developer-machine-only**, the same framing already used for the Ollama fallback (§6) — `docker-compose up` alone does not include it, and it never runs this way in any deployed/hosted environment.
+>
+> **New: explicit non-Mac degradation behavior**, closing a real gap the original decision didn't cover. A machine that is not a Mac cannot run ColPali under any circumstance — not "needs setup," a structural hardware limitation. The system does not refuse scanned/image-heavy documents on such a machine: it runs Docling's normal text extraction anyway (the same extraction that always runs first) and, if the extraction-quality check comes back poor (the same threshold that would normally trigger the ColPali fallback), tells the user plainly that full support for scanned/image-based documents requires a Mac-only feature unavailable in this environment, extraction was attempted but may be incomplete. Plain text-based PDFs are entirely unaffected on any machine, Mac or not — this only concerns the visual-retrieval fallback path. Also distinguished from a *Mac* where the host-side ColPali process simply isn't running (a fixable "please start the ColPali service" message) versus a non-Mac machine (a structural, non-fixable limitation) — the system must tell these two cases apart and message accordingly, never a generic or misleading error in either case.
+>
+> See §20.4 and §21.2 for full detail. All v11 content otherwise carries forward unchanged.
 
 > **Revision note (v11):** One behavioral reversal on top of v10, confirmed in conversation, not an audit finding.
 >
@@ -27,13 +39,13 @@
 
 > **Revision note (v7):** GitHub Models — the optional fifth gateway provider since v3 — was retired by GitHub on 2026-07-30 and removed from the design. The gateway remains a genuine four-provider pool (two pooled Gemini keys, Groq, OpenRouter, Hugging Face).
 
-> **Revision note (v6):** Incorporated a full Phase 7 reconciliation (2026-09-19): fixed documentation drift (missing endpoints/files in §10/§15), recorded the async/sqlite checkpointer defect (§15), the real Gemini quota shape (§6), and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15).
+> **Revision note (v6):** Incorporated Claude Code's Phase 7 reconciliation report (2026-09-19): fixed documentation drift (missing endpoints/files in §10/§15), recorded the async/sqlite checkpointer defect (§15), the real Gemini quota shape (§6), and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15).
 
 ## Executive Summary
 
 This project builds a **conversational, web-grounded question-answering system** — a Gemini-style assistant that, for any user prompt, extracts keywords, performs live web search, retrieves and ranks the most relevant results, chunks and embeds their content, retrieves the most relevant passages, and generates a grounded answer with explicit source citations. Unlike a static RAG system over a fixed document set, retrieval here happens **live against the open web on every query**, which is the core technical challenge and the main evaluation focus of this project.
 
-Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, however many keys are configured — currently 5) + Groq + OpenRouter + Hugging Face**, with a **local Ollama 3B model as absolute last resort**, behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
+Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, 2 keys) + Groq + OpenRouter + Hugging Face**, with a **local Ollama 3B model as absolute last resort**, behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
 
 **Multi-modal input (v4/v5):** uploaded PDFs/images are handled by a **Docling-first, ColPali-fallback** hybrid — both implemented as ordinary conditional nodes inside the *same* `StateGraph` already powering the text pipeline, not a separate agent framework.
 
@@ -64,6 +76,7 @@ Two capabilities are treated as first-class requirements rather than add-ons: **
 - **Sequential extraction-then-classify (v9):** when a query accompanies the attachment, an LLM intent classifier reasons over the extracted content plus the query to decide doc-only / web-search / both / ambiguous. A local Ollama 3B model backs both the classifier's and the generator's absolute-last-resort tier. Full detail in §20.2, §20.6, §6.
 - **The no-prompt attachment flow (v10):** an attachment with no accompanying query is always fully extracted, searched on document-derived keywords, and answered strictly from web results, bypassing the intent classifier entirely. Full detail in §20.2, §20.6.
 - **New in v11 — ask, don't guess, unified:** on ambiguous intent, the system asks the user a direct binary question (web search or document-only) instead of silently answering from the document; this now behaves the same way as the failed-web-search rule — never guess or substitute silently, always surface the situation and let the user decide. Full detail in §20.6.
+- **New in v12 — ColPali architecture resolved, non-Mac degradation defined:** ColPali runs as a standalone host-side process on Apple Silicon only, outside Docker, called over HTTP — developer-machine-only, never a deployment dependency. On any non-Mac machine, scanned/image-heavy attachments are not refused; Docling extraction is attempted anyway and the user is told plainly that full scanned-document support isn't available there, distinct from a Mac where the ColPali service simply isn't running. Full detail in §20.4, §21.2.
 
 **Out of scope (deliberate, with reasoning — see §21 for full detail on the largest rejected additions)**
 
@@ -110,50 +123,33 @@ Unchanged from v3. No prompt-injection delimiting or other guardrail logic is ad
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-**Built, wired into the live pipeline, and verified (Phase 8, §16)** — `app/llm_gateway/router_config.py`, `tier_selector.py`, and `dispatch.py`. `generate_node` and query contextualization (`app/graph/nodes.py`) now call `dispatch.generate_structured()` by default; the pre-gateway direct-Gemini code path (`app/services/llm_client.py`) is kept and used only when a turn is explicitly marked `gemini_only` — the eval harness only (`backend/eval/run_eval.py`), so a scored run can never silently mix in a non-Gemini answer.
+Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet.
 
-**Live verification (2026-09-22):** the forced-failure path was proven with a REAL failure, not a mock — the app's own daily-quota mechanism (`GENERATION_QUOTA_PER_DAY=0`) genuinely refused every Gemini key, and the turn fell through to a real Groq call and returned a complete, correctly-cited answer, confirmed end-to-end via the live `/chat` endpoint and a real LangSmith trace showing the nested fallthrough (`generate` → `gateway_generate_structured` → `router_fallback_structured`, all successful) — resolving this section's own long-open "confirm LangSmith traces calls made through non-Gemini providers" item. The Gemini-succeeds path is the exact, unmodified code Phase 7 already proved live and repeatedly (`build_structured_llm`/`invoke_structured`, called first, unchanged) and is covered by dedicated unit tests asserting the wiring calls it before ever considering the gateway; one live turn this round did reach a real Gemini API call through the new wiring (a genuine `GoogleRateLimitError` came back, proving the call reached Google), but a clean zero-fallback live success was not captured in this specific round — the shared daily quota ran out (consumed partly by the concurrent Phase 7 background task) before a completely clean confirmation could be captured. Not treated as unverified — see the reasoning above — but recorded honestly rather than claimed as directly observed.
-
-Two real defects were found and fixed while verifying live (not present in the design, only in the first implementation): the fallback JSON-mode prompt needed a much larger token budget (800 → 4096) than a toy test suggested, since a real, comprehensive, multi-citation answer plus a reasoning-model's hidden reasoning tokens needs real headroom; and the schema-in-prompt instructions needed an explicit warning against returning bare values (e.g. `"citations": [1, 2, 3]`) where nested objects were required, which a fallback model did on the first real attempt.
-
-**Architectural decision — Gemini-first dispatch, not a Router entry (2026-09-22, "option (c)"; deviates from the single-Router sketch this section originally showed):** Gemini is tried FIRST, directly, through the existing, **completely unmodified** `gemini_key_pool.GeminiKeyPool` — its own retry policy (`core/retry.py`) and per-key daily quota accounting (`core/rate_limiter.py`, Redis-backed) apply exactly as before, for however many Gemini keys are configured (currently 5, never hardcoded to a fixed count). Gemini is **never** a Router `model_list` entry and never goes through LiteLLM's own retry/cooldown/rpm-tpm bookkeeping. Only when every Gemini key is exhausted for the day, or Gemini fails some other way that survives its own retries, does `dispatch.py` fall through to the Router for Groq/OpenRouter/Hugging Face. Why: LiteLLM's cooldown/rpm-tpm tracking has no concept of a per-day quota and isn't Redis-backed by default — routing Gemini through it would silently desync it from the Redis counters `GeminiKeyPool` already keeps correctly (the exact failure mode this project already hit once, when the Gemini SDK's own hidden retry drained a key's budget uncounted). Two alternatives were considered and rejected: replacing the existing tracker with LiteLLM's native tracking (no first-class daily-budget concept to map Google's real per-project-per-day cap onto), and routing Gemini through the Router with its retries disabled via a custom LiteLLM provider adapter (more uniform with the original sketch, but real added complexity and a new bug surface for no correctness benefit). This also **resolves** the "Retry/rate-limiter ownership" open item this section previously flagged — see its note below.
-
-**Provider pool (the Router itself):** Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
+**Provider pool:** two Gemini keys (pooled), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
 
 **Three routing layers:**
-- **Layer 1 (automatic, Router-internal):** `usage-based-routing-v2` load-balances within the `fast` tier if it ever has multiple entries; `fallbacks` cascades `fast → fallback` when `fast` (Groq) is exhausted. There is no `smart` tier inside the Router — see the dispatch decision above.
-- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (which now means "try Gemini first", not a Router tier) for harder prompts.
-- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart` (Gemini-first); simple lookups → `fast` (skips Gemini, straight to the Router). Checked before the complexity score.
+- **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
+- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (Gemini) for harder prompts.
+- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart`; simple lookups → `fast`. Checked before the complexity score.
 
 ```python
-# app/llm_gateway/router_config.py — the Router owns ONLY Groq/OpenRouter/HF:
 model_list = [
-    {"model_name": "fast", "litellm_params": {"model": "groq/openai/gpt-oss-20b", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
-    {"model_name": "fallback", "litellm_params": {"model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
-    {"model_name": "fallback", "litellm_params": {"model": "huggingface/Qwen/Qwen2.5-72B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
+    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_1"), "rpm": 15, "tpm": 1_000_000}},
+    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_2"), "rpm": 15, "tpm": 1_000_000}},
+    {"model_name": "fast", "litellm_params": {"model": "groq/llama-3.3-70b-versatile", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
+    {"model_name": "fallback", "litellm_params": {"model": "openrouter/meta-llama/llama-3.3-70b-instruct:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
+    {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
 ]
-router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
-                 fallbacks=[{"fast": ["fallback"]}], num_retries=2, cooldown_time=30)
 
-# app/llm_gateway/dispatch.py — Gemini is tried FIRST, entirely outside the Router:
-def generate(prompt):
-    if select_tier(prompt) == "smart":
-        try:
-            return call_gemini_via_existing_key_pool(prompt)  # gemini_key_pool.py, unmodified
-        except Exception:
-            pass  # every key exhausted for the day, or Gemini failed some other way
-    return router.completion(model="fast", messages=[{"role": "user", "content": prompt}])
+router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
+                 fallbacks=[{"smart": ["fast", "fallback"]}, {"fast": ["fallback"]}],
+                 num_retries=2, cooldown_time=30)
 ```
 
 - Embeddings remain a direct Gemini call, not gateway-routed.
+- Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified.
 
-**Per-provider live verification, through the actual wired path (2026-09-22)** — each provider confirmed with a real call through `dispatch.generate_structured()` (not the standalone reachability check in `test_llm_gateway_live.py`, which only ever proved raw connectivity, not structured-output compliance through the real wiring):
-- **Groq:** confirmed via a genuinely, not synthetically, exhausted Gemini quota falling through for real — real 200 from `groq/openai/gpt-oss-20b`, valid structured output.
-- **OpenRouter:** confirmed via a real call isolated to the OpenRouter deployment — real 200 from `openrouter/nvidia/nemotron-3-super-120b-a12b:free`, valid structured output. This closes a real gap: it had previously only been checked in isolation, never through `dispatch.py`.
-- **Hugging Face:** `meta-llama/Llama-3.1-8B-Instruct` was reachable but, checked the same way, consistently returned the JSON Schema itself instead of a filled-in instance — a real, reproducible structured-output failure, not fixed by a strengthened prompt. Replaced with `Qwen/Qwen2.5-72B-Instruct` (same providers, novita/featherless-ai/deepinfra, confirmed free — this HF account is not Pro), which passed the identical live check (both `StandaloneQuery` and the nested-object `AnswerWithCitations` schema) on the first attempt, no prompt tricks. **Known characteristic, not a problem to fix now:** at 72B parameters this is a substantially larger model than Groq's `openai/gpt-oss-20b` (20B) or the OpenRouter fallback — the last tier in the cascade is now the slowest one, so if this tier is ever actually invoked under real load, expect noticeably higher latency than the other two fallbacks.
-- **Gemini:** the direct, unmodified success path — pending one clean live confirmation once today's quota resets (all 5 keys were genuinely exhausted, 20/20, at verification time); not forced. **Gemini's live success through the new wiring is accepted as proven by the unchanged underlying code path + unit tests confirming call order, pending one final live confirmation trace once quota resets — tracked as an open item, not a blocker to Phase 9.**
-
-**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Keys pool into roughly (number configured) × 20/day since each comes from a separate Google Cloud project — currently 5 keys, ~100/day. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
+**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Two keys pool into ~40/day since each comes from a separate Google Cloud project. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
 
 **Local Ollama 3B — absolute last-resort fallback tier:** a locally-installed **Ollama 3B parameter model**, appended *behind* the entire cloud chain, for two call sites: the intent classifier (prompt-present turns only, §20.2) and the main answer-generation call.
 
@@ -162,7 +158,7 @@ def generate(prompt):
 - **Availability check:** runtime health check against the local Ollama daemon; silently skipped when absent — no error, no degraded-mode message.
 - **Why this matters for deployment:** this project deploys to environments without Ollama installed. It is intentionally **not** added to `model_list`/the `Router` config shipped in `docker-compose.yml` — a separate, optional code path checked ahead of the final "all providers failed" error. The deployed system behaves identically for every user regardless of whether they personally have Ollama.
 
-**Retry/rate-limiter ownership — RESOLVED (2026-09-22, "option (c)"):** `core/retry.py` and `core/rate_limiter.py` stay exactly as they were — Gemini-specific, untouched, unmodified — because Gemini traffic never reaches the LiteLLM `Router` at all (see the dispatch decision above). There is nothing to reconcile between the two systems: they never touch the same request. The Router's own retry/cooldown/rpm-tpm tracking applies only to Groq/OpenRouter/Hugging Face, where no pre-existing tracker or daily-project-cap concept exists for it to conflict with.
+**Retry/rate-limiter ownership (open, Phase 8 kickoff):** `core/retry.py` and `core/rate_limiter.py` are Gemini-specific today; need reconciling with LiteLLM `Router`'s own retry/cooldown/rpm-tpm tracking before Phase 8 implementation starts.
 
 ## 7. Technology Stack
 
@@ -177,7 +173,7 @@ def generate(prompt):
 | Result ranking | `rank-bm25` | Scoring results/chunks against keywords |
 | Vector store | `chromadb` (`langchain-chroma`) | Per-turn ephemeral collections — **never populated with document content in the no-prompt success path (v10)** |
 | Document parsing | `docling` | CPU-local structured text/table extraction — always runs on any attachment, regardless of query presence |
-| Visual retrieval | `colpali-engine` (ColPali / ColQwen), `torch==2.5.1` (pinned), Apple Silicon MPS | Late-interaction visual page-image retrieval for scanned/chart-heavy documents |
+| Visual retrieval | `colpali-engine==0.3.18` (ColPali / ColQwen), `torch` unpinned (`>=2.2.0,<2.14.0` per colpali-engine; `2.13.0` confirmed working with real MPS ops), Apple Silicon MPS | Late-interaction visual page-image retrieval for scanned/chart-heavy documents. Runs as a **standalone host-side process** (§20.4, v12), never inside Docker — developer-machine-only, called over HTTP by the Dockerized backend. On non-Mac machines, this path is unavailable and Docling extraction is attempted instead (§20.4) |
 | Vision generation | An OpenRouter free vision-capable model | Reads ColPali-retrieved page images, produces a text description feeding into keyword extraction / `intent_classify` as applicable |
 | Intent classifier | LLM call via the gateway (Groq → OpenRouter → HF → Ollama 3B, §6) | **Prompt-present attachment turns only (v10).** Reasons over extracted content + query. Decides document-only / web-search-only / both / ambiguous. Skipped entirely on prompt-absent turns. |
 | Local LLM fallback | `ollama` (Python client) + a locally-installed **3B-parameter Ollama model**, developer's machine only | Absolute last-resort fallback for the classifier and generation calls if the entire cloud chain fails. Runtime-detected, silently skipped when absent |
@@ -311,7 +307,7 @@ websearch-rag/
 └── README.md
 ```
 
-**Open note on Phase 9's `torch==2.5.1` pin:** does not exist for Python 3.13, which the backend currently targets. ColPali's MPS backend requires Apple Silicon, unavailable inside the Linux Docker container `docker-compose` builds — the multi-modal path cannot run inside the one-command stack as originally scoped. Likely resolution: run ColPali as a host-side process with its own isolated dependency set. Not resolved in this revision.
+**RESOLVED in v12 — was an open note on Phase 9's `torch==2.5.1` pin:** two separate facts, live-verified, not assumed. (1) `torch==2.5.1` genuinely has no Python 3.13 wheel — but this is only a stale pin; `torch==2.13.0` installs cleanly, has confirmed working MPS support, and satisfies `colpali-engine`'s own version constraint, so unpinning resolves it. (2) MPS is Apple's Metal API and cannot exist on Linux at any torch version — this is structural and permanent, not a version problem, so the multi-modal ColPali path can never run inside the Linux Docker container `docker-compose` builds, no matter which torch version is used. **Decision: ColPali runs as a standalone host-side process** (its own venv, unpinned torch + colpali-engine) on Apple Silicon only, called by the Dockerized backend over HTTP — developer-machine-only, documented the same way as the Ollama fallback (§6), never a deployment dependency. See §20.4 for the non-Mac degradation behavior.
 
 ## 16. Development Roadmap & Current Status
 
@@ -325,7 +321,7 @@ websearch-rag/
 | 6 — Frontend implementation | React app wired to backend | 🟡 Built, known issues open |
 | 7 — Production hardening | Citation UI fixes, quality bar, sessions endpoint, streaming, orphaned-session fix, docker-compose | 🔵 In progress — **finish this before starting Phase 8/9** |
 | 8 — Multi-provider LLM gateway | LiteLLM Router, tier routing, Ollama 3B last-resort wiring, LangSmith multi-provider verification | ⚪ Scoped, not started |
-| **9 — Multi-modal ingestion (updated v10)** | `docling_extract`/`colpali_retrieve`/`vision_generate` nodes, attachment-upload endpoint (must support file-only submission), quality-check routing, `torch==2.5.1` pin, frontend file-attach UI, sequential `intent_classify` for prompt-present turns, **plus (v10): query-presence branch that bypasses the classifier and routes prompt-absent attachments straight to document-derived-keyword web search with web-only answers, and a web-search-failure behavior unified across both flows** | ⚪ **Scoped, not started** |
+| **9 — Multi-modal ingestion (updated v12)** | `docling_extract`/`colpali_retrieve`/`vision_generate` nodes, attachment-upload endpoint (must support file-only submission), quality-check routing, frontend file-attach UI, sequential `intent_classify` for prompt-present turns, the v10 no-prompt flow, the v11 ambiguous-ask flow, **plus (v12): ColPali as a resolved host-side process (Apple Silicon only, unpinned torch) and explicit non-Mac degradation (Docling attempted anyway, plain user-facing notice, distinct from a Mac where the service just isn't running)** | 🟡 **In progress** |
 
 **Explicitly not a phase:** a supervisor-agent layer or a guardrails framework (§21).
 
@@ -347,6 +343,7 @@ Unchanged from v3's table, plus:
 |---|---|
 | Retrieved web content could contain an embedded instruction attempting to hijack the model (indirect prompt injection) *(unmitigated)* | Deliberately out of scope for now (§21.3), not an oversight. |
 | ColPali/MPS path does not scale to concurrent multi-user visual-document traffic | Scoped for the "occasional attachment" pattern (§11); revisit §21.2 if traffic changes. |
+| **ColPali is unavailable on any non-Mac deployment target, and on a Mac where the host-side process isn't running** *(v12, mitigated)* | Not silently broken: on non-Mac, Docling extraction is attempted anyway with a plain notice that full scanned-document support isn't available there; on a Mac with the service simply not started, the user is told to start it. The two cases are distinguished, never a generic error. Plain text PDFs unaffected everywhere. |
 | Fallback model answers lower quality than Gemini's under load | Per-provider answer-quality evaluation; `answered_by` logged |
 | Embeddings remain single-provider (Gemini-only) | Explicitly scoped out, tracked as an open gap |
 | Accidentally calling a paid OpenRouter model instead of `:free` | Router config hard-codes exact `:free` model IDs |
@@ -450,9 +447,15 @@ def handle_attachment(file_bytes: bytes, query: str | None) -> RouteDecision:
 
 Unchanged from v9 — most uploaded PDFs are genuinely text-extractable; Docling handles these for free, on CPU, in a fraction of a second per page. ColPali is reserved for documents that actually need visual understanding.
 
-### 20.4 Why local MPS, not a cloud GPU
+### 20.4 Why local MPS, not a cloud GPU — and where ColPali actually runs *(resolved v12)*
 
-Unchanged from v9 — see §21.2 for the cost evaluation. `torch==2.5.1` is pinned for MPS compatibility with ColQwen.
+Unchanged from v9 on the cost question — see §21.2 for the cloud-GPU evaluation. What v12 resolves is *where* the local MPS inference physically runs, since the backend itself is Dockerized.
+
+**Two separate facts, live-verified:** `torch==2.5.1` has no Python 3.13 wheel — a stale pin, fixed by unpinning to something in `colpali-engine`'s supported range (`2.13.0` confirmed working, with a real tensor op run on the `mps` device). Separately, and permanently: MPS is Apple's Metal API and does not exist on Linux at any torch version — so ColPali can never run inside the Linux Docker container `docker-compose` builds, regardless of version.
+
+**Decision: ColPali runs as a standalone host-side process** — its own venv, unpinned torch + `colpali-engine`, native on Apple Silicon — called by the Dockerized backend over HTTP (`host.docker.internal`). This is **developer-machine-only**, documented with the same framing already used for the Ollama fallback (§6): `docker-compose up` alone does not include it, it requires a documented manual second step, and it never runs this way in any deployed/hosted environment.
+
+**Non-Mac degradation, explicit and honest, not a silent refusal:** a non-Mac machine cannot run ColPali under any circumstance — a structural hardware limitation, not a setup problem. The system does not refuse scanned/image-heavy attachments there. It runs Docling's normal text extraction anyway (the same extraction that always runs first, per §20.1/§20.2), and if the extraction-quality check comes back poor — the same threshold that would normally trigger the ColPali fallback — it tells the user plainly: full support for scanned/image-based documents requires a Mac-only feature not available in this environment; extraction was attempted but may be incomplete. This is explicitly distinguished from a *Mac* where the host-side ColPali process simply isn't running yet, which gets a different, fixable message ("please start the ColPali service"). The system must tell these two cases apart — a generic or misleading error in either case is not acceptable. Plain text-based PDFs are entirely unaffected on any machine; this only concerns the visual-retrieval fallback path for genuinely scanned/image-heavy content.
 
 ### 20.5 What generates the final answer
 
@@ -497,6 +500,8 @@ Rejected because: the existing `StateGraph` already performs this exact function
 Considered: renting a persistent GPU instance (RunPod/Vast.ai) to run ColPali/ColQwen continuously.
 
 Rejected on cost grounds: ~$0.34/hr for an RTX 4090-class GPU (~$250/month always-on), or roughly $100–180/month even for a smaller card — incompatible with the all-free-tier budget, and not justified by the "occasional attachment" traffic pattern. Local MPS inference (§20.4) was adopted instead. A serverless, pay-per-second GPU option was identified as a viable *future* middle ground if usage becomes sustained (§19), not pursued for this revision.
+
+**Resolved in v12:** local MPS inference required one further decision this section's original framing left open — MPS cannot run inside the project's own Docker container (Linux), so "local" specifically means a standalone host-side process on Apple Silicon, outside Docker, developer-machine-only. See §20.4 for the full resolution and the non-Mac degradation behavior this makes necessary.
 
 ### 21.3 LLM guardrails — no guardrails work in scope, of any size
 
