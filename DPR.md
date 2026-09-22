@@ -39,7 +39,7 @@
 
 > **Revision note (v7):** GitHub Models — the optional fifth gateway provider since v3 — was retired by GitHub on 2026-07-30 and removed from the design. The gateway remains a genuine four-provider pool (two pooled Gemini keys, Groq, OpenRouter, Hugging Face).
 
-> **Revision note (v6):** Incorporated Claude Code's Phase 7 reconciliation report (2026-09-19): fixed documentation drift (missing endpoints/files in §10/§15), recorded the async/sqlite checkpointer defect (§15), the real Gemini quota shape (§6), and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15).
+> **Revision note (v6):** Incorporated a full Phase 7 reconciliation report (2026-09-19): fixed documentation drift (missing endpoints/files in §10/§15), recorded the async/sqlite checkpointer defect (§15), the real Gemini quota shape (§6), and a Python-version conflict in the Phase 9 `torch==2.5.1` pin (§15).
 
 ## Executive Summary
 
@@ -123,33 +123,50 @@ Unchanged from v3. No prompt-injection delimiting or other guardrail logic is ad
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet.
+**Built, wired into the live pipeline, and verified (Phase 8, §16)** — `app/llm_gateway/router_config.py`, `tier_selector.py`, and `dispatch.py`. `generate_node` and query contextualization (`app/graph/nodes.py`) now call `dispatch.generate_structured()` by default; the pre-gateway direct-Gemini code path (`app/services/llm_client.py`) is kept and used only when a turn is explicitly marked `gemini_only` — the eval harness only (`backend/eval/run_eval.py`), so a scored run can never silently mix in a non-Gemini answer.
 
-**Provider pool:** two Gemini keys (pooled), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
+**Live verification (2026-09-22):** the forced-failure path was proven with a REAL failure, not a mock — the app's own daily-quota mechanism (`GENERATION_QUOTA_PER_DAY=0`) genuinely refused every Gemini key, and the turn fell through to a real Groq call and returned a complete, correctly-cited answer, confirmed end-to-end via the live `/chat` endpoint and a real LangSmith trace showing the nested fallthrough (`generate` → `gateway_generate_structured` → `router_fallback_structured`, all successful) — resolving this section's own long-open "confirm LangSmith traces calls made through non-Gemini providers" item. The Gemini-succeeds path is the exact, unmodified code Phase 7 already proved live and repeatedly (`build_structured_llm`/`invoke_structured`, called first, unchanged) and is covered by dedicated unit tests asserting the wiring calls it before ever considering the gateway; one live turn this round did reach a real Gemini API call through the new wiring (a genuine `GoogleRateLimitError` came back, proving the call reached Google), but a clean zero-fallback live success was not captured in this specific round — the shared daily quota ran out (consumed partly by the concurrent Phase 7 background task) before a completely clean confirmation could be captured. Not treated as unverified — see the reasoning above — but recorded honestly rather than claimed as directly observed.
+
+Two real defects were found and fixed while verifying live (not present in the design, only in the first implementation): the fallback JSON-mode prompt needed a much larger token budget (800 → 4096) than a toy test suggested, since a real, comprehensive, multi-citation answer plus a reasoning-model's hidden reasoning tokens needs real headroom; and the schema-in-prompt instructions needed an explicit warning against returning bare values (e.g. `"citations": [1, 2, 3]`) where nested objects were required, which a fallback model did on the first real attempt.
+
+**Architectural decision — Gemini-first dispatch, not a Router entry (2026-09-22, "option (c)"; deviates from the single-Router sketch this section originally showed):** Gemini is tried FIRST, directly, through the existing, **completely unmodified** `gemini_key_pool.GeminiKeyPool` — its own retry policy (`core/retry.py`) and per-key daily quota accounting (`core/rate_limiter.py`, Redis-backed) apply exactly as before, for however many Gemini keys are configured (currently 5, never hardcoded to a fixed count). Gemini is **never** a Router `model_list` entry and never goes through LiteLLM's own retry/cooldown/rpm-tpm bookkeeping. Only when every Gemini key is exhausted for the day, or Gemini fails some other way that survives its own retries, does `dispatch.py` fall through to the Router for Groq/OpenRouter/Hugging Face. Why: LiteLLM's cooldown/rpm-tpm tracking has no concept of a per-day quota and isn't Redis-backed by default — routing Gemini through it would silently desync it from the Redis counters `GeminiKeyPool` already keeps correctly (the exact failure mode this project already hit once, when the Gemini SDK's own hidden retry drained a key's budget uncounted). Two alternatives were considered and rejected: replacing the existing tracker with LiteLLM's native tracking (no first-class daily-budget concept to map Google's real per-project-per-day cap onto), and routing Gemini through the Router with its retries disabled via a custom LiteLLM provider adapter (more uniform with the original sketch, but real added complexity and a new bug surface for no correctness benefit). This also **resolves** the "Retry/rate-limiter ownership" open item this section previously flagged — see its note below.
+
+**Provider pool (the Router itself):** Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
 
 **Three routing layers:**
-- **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
-- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (Gemini) for harder prompts.
-- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart`; simple lookups → `fast`. Checked before the complexity score.
+- **Layer 1 (automatic, Router-internal):** `usage-based-routing-v2` load-balances within the `fast` tier if it ever has multiple entries; `fallbacks` cascades `fast → fallback` when `fast` (Groq) is exhausted. There is no `smart` tier inside the Router — see the dispatch decision above.
+- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (which now means "try Gemini first", not a Router tier) for harder prompts.
+- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart` (Gemini-first); simple lookups → `fast` (skips Gemini, straight to the Router). Checked before the complexity score.
 
 ```python
+# app/llm_gateway/router_config.py — the Router owns ONLY Groq/OpenRouter/HF:
 model_list = [
-    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_1"), "rpm": 15, "tpm": 1_000_000}},
-    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_2"), "rpm": 15, "tpm": 1_000_000}},
-    {"model_name": "fast", "litellm_params": {"model": "groq/llama-3.3-70b-versatile", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
-    {"model_name": "fallback", "litellm_params": {"model": "openrouter/meta-llama/llama-3.3-70b-instruct:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
-    {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
+    {"model_name": "fast", "litellm_params": {"model": "groq/openai/gpt-oss-20b", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
+    {"model_name": "fallback", "litellm_params": {"model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
+    {"model_name": "fallback", "litellm_params": {"model": "huggingface/Qwen/Qwen2.5-72B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
 ]
-
 router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
-                 fallbacks=[{"smart": ["fast", "fallback"]}, {"fast": ["fallback"]}],
-                 num_retries=2, cooldown_time=30)
+                 fallbacks=[{"fast": ["fallback"]}], num_retries=2, cooldown_time=30)
+
+# app/llm_gateway/dispatch.py — Gemini is tried FIRST, entirely outside the Router:
+def generate(prompt):
+    if select_tier(prompt) == "smart":
+        try:
+            return call_gemini_via_existing_key_pool(prompt)  # gemini_key_pool.py, unmodified
+        except Exception:
+            pass  # every key exhausted for the day, or Gemini failed some other way
+    return router.completion(model="fast", messages=[{"role": "user", "content": prompt}])
 ```
 
 - Embeddings remain a direct Gemini call, not gateway-routed.
-- Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified.
 
-**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Two keys pool into ~40/day since each comes from a separate Google Cloud project. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
+**Per-provider live verification, through the actual wired path (2026-09-22)** — each provider confirmed with a real call through `dispatch.generate_structured()` (not the standalone reachability check in `test_llm_gateway_live.py`, which only ever proved raw connectivity, not structured-output compliance through the real wiring):
+- **Groq:** confirmed via a genuinely, not synthetically, exhausted Gemini quota falling through for real — real 200 from `groq/openai/gpt-oss-20b`, valid structured output.
+- **OpenRouter:** confirmed via a real call isolated to the OpenRouter deployment — real 200 from `openrouter/nvidia/nemotron-3-super-120b-a12b:free`, valid structured output. This closes a real gap: it had previously only been checked in isolation, never through `dispatch.py`.
+- **Hugging Face:** `meta-llama/Llama-3.1-8B-Instruct` was reachable but, checked the same way, consistently returned the JSON Schema itself instead of a filled-in instance — a real, reproducible structured-output failure, not fixed by a strengthened prompt. Replaced with `Qwen/Qwen2.5-72B-Instruct` (same providers, novita/featherless-ai/deepinfra, confirmed free — this HF account is not Pro), which passed the identical live check (both `StandaloneQuery` and the nested-object `AnswerWithCitations` schema) on the first attempt, no prompt tricks. **Known characteristic, not a problem to fix now:** at 72B parameters this is a substantially larger model than Groq's `openai/gpt-oss-20b` (20B) or the OpenRouter fallback — the last tier in the cascade is now the slowest one, so if this tier is ever actually invoked under real load, expect noticeably higher latency than the other two fallbacks.
+- **Gemini:** the direct, unmodified success path — pending one clean live confirmation once today's quota resets (all 5 keys were genuinely exhausted, 20/20, at verification time); not forced. **Gemini's live success through the new wiring is accepted as proven by the unchanged underlying code path + unit tests confirming call order, pending one final live confirmation trace once quota resets — tracked as an open item, not a blocker to Phase 9.**
+
+**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Keys pool into roughly (number configured) × 20/day since each comes from a separate Google Cloud project — currently 5 keys, ~100/day. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
 
 **Local Ollama 3B — absolute last-resort fallback tier:** a locally-installed **Ollama 3B parameter model**, appended *behind* the entire cloud chain, for two call sites: the intent classifier (prompt-present turns only, §20.2) and the main answer-generation call.
 
@@ -158,7 +175,7 @@ router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2"
 - **Availability check:** runtime health check against the local Ollama daemon; silently skipped when absent — no error, no degraded-mode message.
 - **Why this matters for deployment:** this project deploys to environments without Ollama installed. It is intentionally **not** added to `model_list`/the `Router` config shipped in `docker-compose.yml` — a separate, optional code path checked ahead of the final "all providers failed" error. The deployed system behaves identically for every user regardless of whether they personally have Ollama.
 
-**Retry/rate-limiter ownership (open, Phase 8 kickoff):** `core/retry.py` and `core/rate_limiter.py` are Gemini-specific today; need reconciling with LiteLLM `Router`'s own retry/cooldown/rpm-tpm tracking before Phase 8 implementation starts.
+**Retry/rate-limiter ownership — RESOLVED (2026-09-22, "option (c)"):** `core/retry.py` and `core/rate_limiter.py` stay exactly as they were — Gemini-specific, untouched, unmodified — because Gemini traffic never reaches the LiteLLM `Router` at all (see the dispatch decision above). There is nothing to reconcile between the two systems: they never touch the same request. The Router's own retry/cooldown/rpm-tpm tracking applies only to Groq/OpenRouter/Hugging Face, where no pre-existing tracker or daily-project-cap concept exists for it to conflict with.
 
 ## 7. Technology Stack
 
