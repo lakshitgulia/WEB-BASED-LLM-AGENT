@@ -110,9 +110,9 @@ Unchanged from v3. No prompt-injection delimiting or other guardrail logic is ad
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-Not started as of this revision (Phase 8, §16) — none of the provider keys below are in `.env` yet.
+**Built and tested as of this revision (Phase 8 kickoff, §16)** — `app/llm_gateway/router_config.py` and `tier_selector.py`. Groq, OpenRouter and Hugging Face are each proven individually reachable with a real call through the exact model string below (`backend/tests/test_llm_gateway_live.py`); Gemini's wiring is verified structurally only (model_list construction), never called live through this new path — see the retry/rate-limiter note below for why. **Not yet wired into the live pipeline:** `generate_node`/query contextualization still call Gemini directly (`app/services/llm_client.py`, `gemini_key_pool.py`); swapping them over to route through this gateway is a separate, later step.
 
-**Provider pool:** two Gemini keys (pooled), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
+**Provider pool:** however many Gemini keys are configured (pooled — currently 5, not hardcoded to a fixed count), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
 
 **Three routing layers:**
 - **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
@@ -121,8 +121,10 @@ Not started as of this revision (Phase 8, §16) — none of the provider keys be
 
 ```python
 model_list = [
-    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_1"), "rpm": 15, "tpm": 1_000_000}},
-    {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_2"), "rpm": 15, "tpm": 1_000_000}},
+    # One "smart" entry per CONFIGURED Gemini key — however many that is (not
+    # hardcoded to two); matches Settings.gemini_api_keys in app/config.py.
+    *[{"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": key, "rpm": 15, "tpm": 1_000_000}}
+      for key in settings.gemini_api_keys],
     {"model_name": "fast", "litellm_params": {"model": "groq/openai/gpt-oss-20b", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
     {"model_name": "fallback", "litellm_params": {"model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
     {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
