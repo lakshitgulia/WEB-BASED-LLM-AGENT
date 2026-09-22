@@ -1,6 +1,14 @@
 # Conversational Web-Grounded RAG Assistant
 
-*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v10 — attachment handling now branches on whether a prompt was typed alongside the file: a prompt-present turn runs the sequential extract-then-classify flow from v9; a prompt-absent turn always fully extracts the attachment, searches the web on document-derived keywords only, and answers from web results alone, never the document — with the document usable only as an explicit, user-requested fallback if that web search fails)*
+*Detailed Project Report (DPR) · GenAI Internship Project · Originally authored September 2026 · Updated September 2026 (v11 — ambiguous intent no longer gets a silent, unasked-for answer: on genuinely ambiguous intent, the system now stops and asks the user a direct binary question — web search, or answer only from the document — pick one, no "both" option offered at that point, and no silent fallback of any kind. This makes ambiguous-intent handling identical in spirit to the failed-web-search rule: never guess, always ask or tell)*
+
+> **Revision note (v11):** One behavioral reversal on top of v10, confirmed in conversation, not an audit finding.
+>
+> **Ambiguous intent now asks the user, instead of silently answering from the document.** v9 introduced a split: ambiguous intent got a silent document answer plus a disclosure note, while a failed web search got an explicit notice to the user. That split is now removed. As of v11, **both cases behave the same way — the system never silently guesses or substitutes, it always surfaces the situation to the user.** Specifically, on ambiguous intent the system asks a direct, binary question: *"web search, or answer only from your document?"* — exactly two options, no "both" offered at this point (even though "both" is a valid `intent_classify` outcome when the classifier IS confident), and no third free-text option. Whichever the user picks becomes that turn's routing decision, equivalent to what a confident `doc_only`/`web_only` classification would have produced. The disclosure-note mechanism from v9/v10 ("web search wasn't available right now, so I answered from your document") is removed entirely — it no longer applies to anything, since ambiguous intent no longer produces a silent answer.
+>
+> This does **not** change the no-prompt attachment flow (v10) or the failed-web-search rule (also unchanged) — those were never part of this split and stay exactly as they were. It also does not change `intent_classify`'s confident outcomes (`doc_only` / `web_only` / `both`) — only what happens when it genuinely cannot decide.
+>
+> See §20.6 for full logic. All v10 content otherwise carries forward unchanged.
 
 > **Revision note (v10):** One structural change on top of v9, confirmed in conversation, not an audit finding.
 >
@@ -31,7 +39,9 @@ Two capabilities are treated as first-class requirements rather than add-ons: **
 
 **v9:** attachment extraction runs *before* the doc-vs-web decision, not alongside it; the intent classifier reasons over the extracted content, not just the query; ask-don't-guess split into ambiguous-intent vs. failed-search behaviors; Ollama 3B confirmed as the last-resort fallback for classifier and generation.
 
-**New in v10:** the no-prompt attachment case is now fully specified. An attachment with **no typed question** always fully extracts, searches the web using document-derived keywords only, and answers **strictly from web results** — the document itself is never used as answer source material in this flow. `intent_classify` is skipped entirely for this case, since the outcome is deterministic. Web-search failure handling is now the same rule in both the prompt-present and prompt-absent flows: tell the user plainly, fall back to the document only on explicit request.
+**v10:** the no-prompt attachment case is now fully specified. An attachment with **no typed question** always fully extracts, searches the web using document-derived keywords only, and answers **strictly from web results** — the document itself is never used as answer source material in this flow. `intent_classify` is skipped entirely for this case, since the outcome is deterministic. Web-search failure handling is now the same rule in both the prompt-present and prompt-absent flows: tell the user plainly, fall back to the document only on explicit request.
+
+**New in v11:** ambiguous intent no longer produces a silent document answer. It now stops and asks the user a direct binary question — web search, or document only — with no "both" option offered and no disclosure-note mechanism. Ambiguous intent and failed web search now behave the same way in spirit: the system never guesses or silently substitutes, it always surfaces the situation and lets the user (or an explicit follow-up request) decide.
 
 ## 1. Objective & Scope
 
@@ -51,8 +61,9 @@ Two capabilities are treated as first-class requirements rather than add-ons: **
 - A production-style, one-command Docker Compose deployment.
 - Multi-provider LLM resilience: generation/contextualization survives any single provider being rate-limited or down (§6).
 - **Multi-modal input:** a user-attached PDF or image is parsed using Docling for text-extractable documents and a local ColPali/ColQwen visual-retrieval fallback (paired with a vision-capable LLM) for scanned/chart-heavy documents. Full detail in §20.
-- **Sequential extraction-then-classify (v9):** when a query accompanies the attachment, an LLM intent classifier reasons over the extracted content plus the query to decide doc-only / web-search / both / ambiguous, with differentiated handling for ambiguous intent vs. an actually-failed web search. A local Ollama 3B model backs both the classifier's and the generator's absolute-last-resort tier. Full detail in §20.2, §20.6, §6.
-- **New in v10 — the no-prompt attachment flow:** an attachment with no accompanying query is always fully extracted, searched on document-derived keywords, and answered strictly from web results, bypassing the intent classifier entirely; web-search failure is handled identically across both the prompt-present and prompt-absent flows. Full detail in §20.2, §20.6.
+- **Sequential extraction-then-classify (v9):** when a query accompanies the attachment, an LLM intent classifier reasons over the extracted content plus the query to decide doc-only / web-search / both / ambiguous. A local Ollama 3B model backs both the classifier's and the generator's absolute-last-resort tier. Full detail in §20.2, §20.6, §6.
+- **The no-prompt attachment flow (v10):** an attachment with no accompanying query is always fully extracted, searched on document-derived keywords, and answered strictly from web results, bypassing the intent classifier entirely. Full detail in §20.2, §20.6.
+- **New in v11 — ask, don't guess, unified:** on ambiguous intent, the system asks the user a direct binary question (web search or document-only) instead of silently answering from the document; this now behaves the same way as the failed-web-search rule — never guess or substitute silently, always surface the situation and let the user decide. Full detail in §20.6.
 
 **Out of scope (deliberate, with reasoning — see §21 for full detail on the largest rejected additions)**
 
@@ -176,7 +187,7 @@ Unchanged from v3, plus: the `messages` table records:
 - `ingested_via`: `text` / `docling` / `colpali_vision`
 - `answered_by`: which LLM provider generated the final answer
 - **`answer_source`** *(new v10)*: `document` / `web` / `both` / `web_only_no_doc` — the last value specifically marks the v10 no-prompt-flow outcome, distinguishing it from a prompt-present `web_only` decision made by the classifier
-- `web_search_status`: `ran` / `skipped_doc_only` / `failed` — unified across both flows as of v10
+- `web_search_status`: `ran` / `skipped_doc_only` / `failed` / `asked_ambiguous` *(new v11)* — unified across both flows as of v10, with the ambiguous-question state added in v11
 
 **Known gap:** no migration tool in the project (`create_all()` only) — adding these columns will not apply to an existing dev database or Docker volume. Adopt a lightweight migration approach (e.g. Alembic) before Phase 8/9 schema changes land.
 
@@ -213,7 +224,8 @@ Unchanged from v3, plus:
 | **Docling extraction tests** | Fixture PDFs (clean text, scanned/image-only, mixed) asserting quality-check routing |
 | **ColPali retrieval tests** | Mocked visual retrieval + vision-model response, asserting cited answer assembly from page images |
 | **Intent classifier tests** | Fixture query + extracted content pairs, labeled doc-only / web-only / both / ambiguous, asserting correct routing and gateway-chain exercise on mocked failures |
-| **Ambiguous-intent tests** | Deliberately ambiguous fixture queries (prompt-present only), asserting silent doc-answer + disclosure note, no clarifying question |
+| **Ambiguous-intent tests** *(updated v11)* | Deliberately ambiguous fixture queries (prompt-present only), asserting the graph stops and presents the binary web-vs-document question, with no silent doc-answer, no disclosure note, and no "both" option offered at this step |
+| **Ambiguous-intent resume tests** *(new v11)* | Fixture responses to the binary question (user picks "web" / user picks "document"), asserting the turn resumes with routing equivalent to a confident `web_only`/`doc_only` classification |
 | **No-prompt attachment tests** *(new v10)* | Fixture attachments with an empty/whitespace-only query, asserting: `intent_classify` is never called, keywords are derived from extracted content alone, and the generated answer contains no document-sourced citations — only web ones |
 | **Unified web-search-failure tests** *(new v10)* | Mocked empty/erroring Tavily response run against **both** flows (prompt-present and prompt-absent), asserting identical behavior in both: a plain failure notice, and document fallback occurring only after an explicit follow-up request, never automatically |
 
@@ -234,7 +246,8 @@ websearch-rag/
 │   │   │   ├── state.py               # Phase 9 (planned): + attachment, docling_quality, extracted_content, has_query, intent fields
 │   │   │   ├── nodes.py               # Phase 9 (planned): + docling_extract, colpali_retrieve, vision_generate,
 │   │   │   │                            intent_classify (prompt-present only, v10), keyword_only_web_route (prompt-absent, v10),
-│   │   │   │                            answer_from_doc_with_note (ambiguous case), report_search_failure (unified, v10)
+│   │   │   │                            ask_web_or_doc (ambiguous case, v11 — replaces v10's answer_from_doc_with_note),
+│   │   │   │                            report_search_failure (unified, v10)
 │   │   │   └── pipeline.py            # Phase 9 (planned): + query-presence conditional edge after extraction (v10)
 │   │   ├── services/
 │   │   │   ├── keyword_extraction.py
@@ -305,7 +318,7 @@ Unchanged from v3, plus:
 
 - **Multi-modal routing accuracy:** Docling quality-check correctly routes text-extractable vs. visual/scanned documents (§13).
 - **Intent-classification accuracy:** `intent_classify`, reasoning over extracted content + query, correctly routes prompt-present attachment turns; correctly flags genuinely ambiguous queries.
-- **Ambiguous-intent correctness:** flagged-ambiguous fixtures get a document answer with the disclosure note, never a clarifying question.
+- **Ambiguous-intent correctness *(updated v11)*:** flagged-ambiguous fixtures get the binary web-vs-document question, never a silent document answer; the user's (or fixture's) response correctly resumes routing as if the classifier had confidently returned that choice.
 - **No-prompt-flow correctness *(new v10)*:** on attachment-only (no query) fixtures, the classifier is never invoked, search keywords are drawn solely from extracted content, and the final answer contains zero document citations — web citations only.
 - **Unified failure-handling correctness *(new v10)*:** a failed/empty web search produces the same plain-failure-notice behavior regardless of which flow triggered it, and document fallback occurs only after an explicit follow-up request in both cases.
 
@@ -321,7 +334,7 @@ Unchanged from v3's table, plus:
 | Embeddings remain single-provider (Gemini-only) | Explicitly scoped out, tracked as an open gap |
 | Accidentally calling a paid OpenRouter model instead of `:free` | Router config hard-codes exact `:free` model IDs |
 | Ollama fallback silently absent in most deployments | Deliberate — runtime-detected, skipped without error when absent (§6) |
-| A user assumes an ambiguous-intent answer was web-checked when it was actually doc-only | Disclosure note always appended on that path (§20.6) |
+| **A turn stalls waiting on the ambiguous-intent question if the user doesn't respond** *(new v11, unmitigated)* | No timeout/default behavior defined yet for an unanswered binary question — flagged as an open gap for Phase 9 design, not assumed away. |
 | A user's expected web check silently didn't happen because Tavily failed | Explicitly surfaced, never silently substituted (§20.6) |
 | **A no-prompt attachment with weak or garbled extraction (e.g. poor OCR, near-blank scan) yields poor search keywords and a low-quality web search** *(new v10, unmitigated)* | No specific handling defined yet — flagged as an open gap for Phase 9 design; likely needs a minimum-keyword-count check before attempting the web search, falling back to the failure-notice path (§20.6) if extraction yields too little to search on meaningfully. |
 | **A no-prompt attachment turn accidentally leaks document content into the answer via a shared Chroma collection or careless prompt construction** *(new v10, mitigated by design)* | The routing explicitly withholds document content from chunk/embed/Chroma in this flow (§3 step 6, §20.2) — this must be enforced structurally in `pipeline.py`, not just by convention, and is called out here so it's tested explicitly (§13) rather than assumed correct. |
@@ -357,7 +370,9 @@ flowchart TD
     IC -- "doc / both" --> CHUNKDOC["Chunk + embed doc text -> Chroma"]
     IC -- "web / both" --> KW1["Extract keywords: content + query"]
     KW1 --> P1
-    IC -- "ambiguous" --> NOTE["Answer from doc silently + disclosure note"]
+    IC -- "ambiguous (v11)" --> ASK["Ask user: web search OR<br/>document-only - pick one, no 'both'"]
+    ASK -- "user picks web" --> KW1
+    ASK -- "user picks document" --> CHUNKDOC
 
     HASQ -- "no (v10)" --> KW2["Extract keywords: content only<br/>(intent_classify bypassed)"]
     KW2 --> WS["Web search on those keywords"]
@@ -367,7 +382,6 @@ flowchart TD
     GEN2 --> OUT["Final answer + citations"]
     GEN --> OUT
     GENWEB --> OUT
-    NOTE --> OUT
 
     P1 -. "Tavily fails/empty (unified v10)" .-> FAIL["Tell user web search failed;<br/>offer doc fallback ONLY if user explicitly asks"]
     FAIL --> OUT
@@ -400,7 +414,9 @@ def handle_attachment(file_bytes: bytes, query: str | None) -> RouteDecision:
     # v9: prompt-present flow. Classifier reasons over extracted content + query.
     decision = call_intent_classifier(query, extracted_content)   # Groq -> OpenRouter -> HF -> Ollama 3B, skips Gemini
     if decision == "ambiguous":
-        return RouteDecision(mode="doc_only_silent_note", extracted_content=extracted_content)
+        # v11: no silent answer. Ask a strict binary question, no "both" option here.
+        user_choice = ask_user(["web_search", "document_only"])
+        decision = "web_only" if user_choice == "web_search" else "doc_only"
     if decision in ("web_only", "both"):
         keywords = extract_keywords(extracted_content, query)     # v9: both sources
         search_results = web_search(keywords)
@@ -425,27 +441,27 @@ Unchanged from v9 — see §21.2 for the cost evaluation. `torch==2.5.1` is pinn
 
 ColPali only retrieves relevant page images; a vision-capable OpenRouter model reads them and produces a text description. That description is treated exactly like Docling-extracted text for everything downstream — it feeds `intent_classify` (prompt-present) or keyword extraction (prompt-absent, v10), and is subject to the same document-content-exclusion rule in the no-prompt success path.
 
-### 20.6 Intent classifier, the two attachment flows, and unified failure handling *(rewritten v10)*
+### 20.6 Intent classifier, the two attachment flows, and one unified "never guess, always surface" rule *(rewritten v11)*
 
 **Two flows, split on query presence, not on attachment type:**
 
 1. **Prompt present** — `intent_classify` runs (Groq → OpenRouter → HF → Ollama 3B, Gemini deliberately skipped to conserve quota), reasoning over both the extracted content and the typed query. It returns `doc_only` / `web_only` / `both` / `ambiguous`.
-   - **`ambiguous`** → the system does **not** ask a clarifying question. It silently answers from the document (cheapest, needs nothing further) and appends: *"web search wasn't available right now, so I answered from your document."*
    - **`web_only` / `both`** → keyword extraction runs on extracted content **and** query; web search follows.
+   - **`ambiguous` *(changed v11)*** → the system does **not** answer, and does **not** guess. It stops and asks the user a direct, binary question: *"web search, or answer only from your document?"* — exactly two options, no "both" offered at this step (even though "both" is a valid confident-classifier outcome), and no open-ended third option. Whichever the user picks becomes that turn's routing decision, resuming exactly as if the classifier had confidently returned `web_only` or `doc_only` in the first place.
 
-2. **Prompt absent (v10)** — `intent_classify` is **bypassed entirely**; there is no ambiguity for it to resolve, since the outcome is fixed by the rule itself.
+2. **Prompt absent (v10, unchanged)** — `intent_classify` is **bypassed entirely**; there is no ambiguity for it to resolve, since the outcome is fixed by the rule itself.
    - Extraction still runs in full (Docling/ColPali), because the document is the *only* source of search keywords when there's no query.
    - Keywords come from extracted content alone.
    - Web search runs on those keywords.
    - **The final answer is built strictly from web results — the extracted document content is never passed to generation and never cited**, even though it was fully analyzed to produce the search keywords.
 
-**Web-search failure — one rule, applied identically in both flows (v10):** if Tavily errors out or returns nothing usable, the system does **not** silently fall back to the document in either flow. It tells the user plainly that web search isn't working right now.
+**Web-search failure — same rule, applied identically in both flows (unchanged from v10):** if Tavily errors out or returns nothing usable, the system does **not** silently fall back to the document in either flow. It tells the user plainly that web search isn't working right now.
    - In the **prompt-present** flow, the document is already a legitimate answer source in some branches (`doc_only`, `both`), so offering it is a small step.
    - In the **prompt-absent** flow, this is the *one* case where the "document never enters the answer" rule relaxes — since the alternative is giving the user nothing at all, an explicit user request ("yes, answer from the document") is treated as sufficient grounds to use the already-extracted content. This is the only path in the no-prompt flow where document content can reach generation, and it only happens on explicit request, never automatically.
 
-The distinction that governs both rules: silence (answering without asking) is acceptable when the *question* was unclear — nothing was actually broken, so a quiet best-effort answer plus a disclosure note is honest and low-friction. Silence is not acceptable when a *service* failed — something was actually broken, and the user deserves to know their expected web-grounded answer didn't happen, rather than unknowingly receiving a substitute they didn't ask for.
+**Why v11 removes the ambiguous/failure split:** v9 drew a distinction — silence was acceptable for an unclear *question* (nothing was broken, so a quiet best-effort answer was framed as honest and low-friction), but not for a failed *service* (something was actually broken, so the user deserved to know). In practice that distinction added complexity without a clear enough benefit: both situations share the same underlying problem — the system does not have enough confidence to act on its own — and a user is better served by one consistent rule than by two different silent/non-silent behaviors depending on *why* the system is unsure. As of v11: **the system never silently guesses or substitutes in either case.** Ambiguous intent asks a direct question up front; a failed web search states the failure and asks before falling back to the document. Same posture, two different situations.
 
-Every outcome is logged (`answer_source`: `document` / `web` / `both` / `web_only_no_doc`; `web_search_status`: `ran` / `skipped_doc_only` / `failed`) and traced in LangSmith, visible in the eval harness (§13, §17) as distinct outcome categories.
+Every outcome is logged (`answer_source`: `document` / `web` / `both` / `web_only_no_doc`; `web_search_status`: `ran` / `skipped_doc_only` / `failed` / `asked_ambiguous` *(new v11)*) and traced in LangSmith, visible in the eval harness (§13, §17) as distinct outcome categories.
 
 **Not a guardrail:** this remains reliability/hallucination-avoidance logic — it changes what the system does when it lacks sufficient information, has no question to reason about, or a dependency fails. It does not reopen §21.3's decision to keep guardrails work out of scope. No content moderation, topic restriction, PII scrubbing, or prompt-injection delimiting was added.
 
@@ -471,4 +487,4 @@ Considered: (a) a full guardrails framework for content moderation, topic restri
 
 **Decision: neither is in scope for this revision.** An explicit product call, not a technical judgment that (b) was unnecessary. The identified exposure is left unmitigated and recorded as an open, known risk (§18). If this decision changes later, §19 is where to pick it back up.
 
-**Note (v10, unchanged from v8/v9):** the ambiguous-intent behavior, the no-prompt web-only flow, and the unified web-search-failure handling (§20.6) are not a reversal of this decision. They govern what the system does when it lacks sufficient information, has no query to reason about, or a dependency fails — reliability behaviors, not content moderation, topic restriction, PII scrubbing, or prompt-injection delimiting. That risk remains open and unmitigated exactly as before.
+**Note (v11, unchanged in substance from v8/v9/v10):** the ambiguous-intent question, the no-prompt web-only flow, and the web-search-failure handling (§20.6) are not a reversal of this decision. They govern what the system does when it lacks sufficient information, has no query to reason about, or a dependency fails — reliability behaviors, not content moderation, topic restriction, PII scrubbing, or prompt-injection delimiting. That risk remains open and unmitigated exactly as before.
