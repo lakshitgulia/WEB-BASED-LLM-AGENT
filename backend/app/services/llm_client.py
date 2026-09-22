@@ -3,6 +3,21 @@ from app.core.retry import gemini_retry
 from app.services.gemini_key_pool import get_key_pool
 
 
+def build_gemini_chat_client(api_key: str):
+    """A plain (unstructured) ChatGoogleGenerativeAI for one specific key.
+    Shared by _PooledStructuredLLM below (which adds .with_structured_output
+    on top) and app/llm_gateway/dispatch.py's Gemini-first step (Phase 8,
+    used as-is, unstructured) — one place for the SDK-retry footgun fix.
+    """
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    # max_retries=1 = one attempt, no SDK-internal retry (it defaults
+    # to 6 and silently re-sends 429/5xx, requests no counter sees).
+    # Retries belong to tenacity in invoke_structured, where the pool
+    # counts each one.
+    return ChatGoogleGenerativeAI(model=get_settings().GENERATION_MODEL, google_api_key=api_key, max_retries=1)
+
+
 class _PooledStructuredLLM:
     """A structured-output Gemini runnable whose API key is chosen per call by
     the key pool (app/services/gemini_key_pool.py) — which also counts the
@@ -16,14 +31,7 @@ class _PooledStructuredLLM:
 
     def _client_for(self, api_key: str):
         if api_key not in self._clients:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-
-            # max_retries=1 = one attempt, no SDK-internal retry (it defaults
-            # to 6 and silently re-sends 429/5xx, requests no counter sees).
-            # Retries belong to tenacity in invoke_structured, where the pool
-            # counts each one.
-            llm = ChatGoogleGenerativeAI(model=get_settings().GENERATION_MODEL, google_api_key=api_key, max_retries=1)
-            self._clients[api_key] = llm.with_structured_output(self._schema)
+            self._clients[api_key] = build_gemini_chat_client(api_key).with_structured_output(self._schema)
         return self._clients[api_key]
 
     def invoke(self, prompt):
