@@ -5,6 +5,31 @@ import os
 # app.config (the settings loader exports .env tracing values, never overriding this).
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
 
+
+def _scrub_litellm_dotenv_pollution() -> None:
+    """Importing `litellm` (app/llm_gateway) runs dotenv.load_dotenv() as a
+    side effect of its own __init__.py, dumping the WHOLE repo-root .env
+    file into the real process environment the first time anything imports
+    it — discovered 2026-09-22 when a new gateway test broke unrelated
+    Settings tests. That's a problem because Settings(_env_file=None, ...)
+    is supposed to isolate a test from the real environment, but pydantic-
+    settings' env-var source still reads real os.environ even with
+    _env_file=None (only the dotenv FILE source is disabled) — so once
+    litellm has polluted os.environ, every "isolated" Settings() in every
+    test file picks up all 5 real Gemini keys instead of the 1-2 a test
+    explicitly constructed. Force the import now, once, and strip whatever
+    it added immediately, before any test runs.
+    """
+    before = set(os.environ)
+    import litellm
+
+    assert litellm.completion  # touch the module so it isn't flagged as an unused import
+    for name in set(os.environ) - before:
+        del os.environ[name]
+
+
+_scrub_litellm_dotenv_pollution()
+
 import pytest
 
 

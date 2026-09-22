@@ -76,6 +76,11 @@ class Settings(BaseSettings):
     GEMINI_KEYS_BY_NUMBER: dict[int, str] = {}
     TAVILY_API_KEY: Optional[str] = None
     LANGCHAIN_API_KEY: Optional[str] = None
+    # Phase 8 LLM gateway providers (app/llm_gateway/router_config.py). Each is
+    # optional: a provider missing its key is simply left out of the model_list.
+    GROQ_API_KEY: Optional[str] = None
+    OPENROUTER_API_KEY: Optional[str] = None
+    HUGGINGFACE_API_KEY: Optional[str] = None
 
     # LangSmith tracing
     LANGCHAIN_TRACING_V2: bool = False
