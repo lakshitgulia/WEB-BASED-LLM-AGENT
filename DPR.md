@@ -110,29 +110,35 @@ Unchanged from v3. No prompt-injection delimiting or other guardrail logic is ad
 
 ## 6. Multi-Provider LLM Gateway & Resilience Layer
 
-**Built and tested as of this revision (Phase 8 kickoff, §16)** — `app/llm_gateway/router_config.py` and `tier_selector.py`. Groq, OpenRouter and Hugging Face are each proven individually reachable with a real call through the exact model string below (`backend/tests/test_llm_gateway_live.py`); Gemini's wiring is verified structurally only (model_list construction), never called live through this new path — see the retry/rate-limiter note below for why. **Not yet wired into the live pipeline:** `generate_node`/query contextualization still call Gemini directly (`app/services/llm_client.py`, `gemini_key_pool.py`); swapping them over to route through this gateway is a separate, later step.
+**Built and tested as of this revision (Phase 8 kickoff, §16)** — `app/llm_gateway/router_config.py`, `tier_selector.py`, and `dispatch.py`. Groq, OpenRouter and Hugging Face — the only 3 providers the Router owns, see below — are each proven individually reachable with a real call through the exact model string below (`backend/tests/test_llm_gateway_live.py`). **Not yet wired into the live pipeline:** `generate_node`/query contextualization still call Gemini directly through `app/services/llm_client.py`/`gemini_key_pool.py`, the exact same code `dispatch.py` itself calls into; swapping the pipeline over to `dispatch.generate()` is a separate, later step.
 
-**Provider pool:** however many Gemini keys are configured (pooled — currently 5, not hardcoded to a fixed count), Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
+**Architectural decision — Gemini-first dispatch, not a Router entry (2026-09-22, "option (c)"; deviates from the single-Router sketch this section originally showed):** Gemini is tried FIRST, directly, through the existing, **completely unmodified** `gemini_key_pool.GeminiKeyPool` — its own retry policy (`core/retry.py`) and per-key daily quota accounting (`core/rate_limiter.py`, Redis-backed) apply exactly as before, for however many Gemini keys are configured (currently 5, never hardcoded to a fixed count). Gemini is **never** a Router `model_list` entry and never goes through LiteLLM's own retry/cooldown/rpm-tpm bookkeeping. Only when every Gemini key is exhausted for the day, or Gemini fails some other way that survives its own retries, does `dispatch.py` fall through to the Router for Groq/OpenRouter/Hugging Face. Why: LiteLLM's cooldown/rpm-tpm tracking has no concept of a per-day quota and isn't Redis-backed by default — routing Gemini through it would silently desync it from the Redis counters `GeminiKeyPool` already keeps correctly (the exact failure mode this project already hit once, when the Gemini SDK's own hidden retry drained a key's budget uncounted). Two alternatives were considered and rejected: replacing the existing tracker with LiteLLM's native tracking (no first-class daily-budget concept to map Google's real per-project-per-day cap onto), and routing Gemini through the Router with its retries disabled via a custom LiteLLM provider adapter (more uniform with the original sketch, but real added complexity and a new bug surface for no correctness benefit). This also **resolves** the "Retry/rate-limiter ownership" open item this section previously flagged — see its note below.
+
+**Provider pool (the Router itself):** Groq, OpenRouter (`:free` models only), Hugging Face — pooled behind a LiteLLM `Router`. GitHub Models remains removed (retired 2026-07-30, §v7 note).
 
 **Three routing layers:**
-- **Layer 1 (automatic):** `usage-based-routing-v2` load-balances within a tier by live rpm/tpm usage; `fallbacks` cascades `smart → fast → fallback` when a tier is exhausted.
-- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (Gemini) for harder prompts.
-- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart`; simple lookups → `fast`. Checked before the complexity score.
+- **Layer 1 (automatic, Router-internal):** `usage-based-routing-v2` load-balances within the `fast` tier if it ever has multiple entries; `fallbacks` cascades `fast → fallback` when `fast` (Groq) is exhausted. There is no `smart` tier inside the Router — see the dispatch decision above.
+- **Layer 2 (custom heuristic):** `score_complexity()` — prompt length, question count, connective words — prefers `smart` (which now means "try Gemini first", not a Router tier) for harder prompts.
+- **Layer 3 (custom, project-specific):** `KEYWORD_TIER_MAP` — comparison/analysis/citation language → `smart` (Gemini-first); simple lookups → `fast` (skips Gemini, straight to the Router). Checked before the complexity score.
 
 ```python
+# app/llm_gateway/router_config.py — the Router owns ONLY Groq/OpenRouter/HF:
 model_list = [
-    # One "smart" entry per CONFIGURED Gemini key — however many that is (not
-    # hardcoded to two); matches Settings.gemini_api_keys in app/config.py.
-    *[{"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": key, "rpm": 15, "tpm": 1_000_000}}
-      for key in settings.gemini_api_keys],
     {"model_name": "fast", "litellm_params": {"model": "groq/openai/gpt-oss-20b", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
     {"model_name": "fallback", "litellm_params": {"model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
     {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
 ]
-
 router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2",
-                 fallbacks=[{"smart": ["fast", "fallback"]}, {"fast": ["fallback"]}],
-                 num_retries=2, cooldown_time=30)
+                 fallbacks=[{"fast": ["fallback"]}], num_retries=2, cooldown_time=30)
+
+# app/llm_gateway/dispatch.py — Gemini is tried FIRST, entirely outside the Router:
+def generate(prompt):
+    if select_tier(prompt) == "smart":
+        try:
+            return call_gemini_via_existing_key_pool(prompt)  # gemini_key_pool.py, unmodified
+        except Exception:
+            pass  # every key exhausted for the day, or Gemini failed some other way
+    return router.completion(model="fast", messages=[{"role": "user", "content": prompt}])
 ```
 
 - Embeddings remain a direct Gemini call, not gateway-routed.
@@ -147,7 +153,7 @@ router = Router(model_list=model_list, routing_strategy="usage-based-routing-v2"
 - **Availability check:** runtime health check against the local Ollama daemon; silently skipped when absent — no error, no degraded-mode message.
 - **Why this matters for deployment:** this project deploys to environments without Ollama installed. It is intentionally **not** added to `model_list`/the `Router` config shipped in `docker-compose.yml` — a separate, optional code path checked ahead of the final "all providers failed" error. The deployed system behaves identically for every user regardless of whether they personally have Ollama.
 
-**Retry/rate-limiter ownership (open, Phase 8 kickoff):** `core/retry.py` and `core/rate_limiter.py` are Gemini-specific today; need reconciling with LiteLLM `Router`'s own retry/cooldown/rpm-tpm tracking before Phase 8 implementation starts.
+**Retry/rate-limiter ownership — RESOLVED (2026-09-22, "option (c)"):** `core/retry.py` and `core/rate_limiter.py` stay exactly as they were — Gemini-specific, untouched, unmodified — because Gemini traffic never reaches the LiteLLM `Router` at all (see the dispatch decision above). There is nothing to reconcile between the two systems: they never touch the same request. The Router's own retry/cooldown/rpm-tpm tracking applies only to Groq/OpenRouter/Hugging Face, where no pre-existing tracker or daily-project-cap concept exists for it to conflict with.
 
 ## 7. Technology Stack
 
