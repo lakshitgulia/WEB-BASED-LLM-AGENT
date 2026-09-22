@@ -389,18 +389,37 @@ def test_the_generation_preflight_reads_the_pool(mocker, two_keys):
 
 
 def test_web_search_is_refused_before_spending_tavily_quota_only_when_every_key_is_spent(mocker, two_keys):
+    """gemini_only=True only: real traffic (default) must NOT refuse early
+    just because Gemini is exhausted — the Phase 8 gateway can still serve
+    it via Groq/OpenRouter/HF, so an early refusal there would be wrong.
+    """
     from app.graph.nodes import web_search_node
 
     search = mocker.patch("app.services.search_service.search", return_value=["r"])
 
     mark_daily_exhausted("generation:key-1", LIMIT)
-    assert web_search_node({"standalone_query": "q"}) == {"raw_results": ["r"]}  # the spare key covers it
+    assert web_search_node({"standalone_query": "q", "gemini_only": True}) == {"raw_results": ["r"]}  # the spare key covers it
 
     mark_daily_exhausted("generation:key-2", LIMIT)
     search.reset_mock()
     with pytest.raises(DailyQuotaExceeded):
-        web_search_node({"standalone_query": "q"})
+        web_search_node({"standalone_query": "q", "gemini_only": True})
     search.assert_not_called()
+
+
+def test_web_search_does_not_refuse_early_for_real_gateway_enabled_traffic(mocker, two_keys):
+    """The counterpart to the test above: with gemini_only unset (real
+    traffic's default), web_search_node must proceed even with every
+    Gemini key exhausted -- the gateway may still serve the turn.
+    """
+    from app.graph.nodes import web_search_node
+
+    search = mocker.patch("app.services.search_service.search", return_value=["r"])
+    mark_daily_exhausted("generation:key-1", LIMIT)
+    mark_daily_exhausted("generation:key-2", LIMIT)
+
+    assert web_search_node({"standalone_query": "q"}) == {"raw_results": ["r"]}
+    search.assert_called_once()
 
 
 def test_embeddings_take_their_key_from_the_pool(mocker, two_keys):

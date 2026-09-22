@@ -179,7 +179,9 @@ def judge_sentences(sentences: list[dict], judge_llm) -> None:
 async def evaluate_prompt(prompt: str, judged: bool, judge_llm) -> dict:
     session_id = chat_log.ensure_session(title=f"[eval] {prompt[:50]}")
     try:
-        state = await run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex)
+        # gemini_only=True: scored numbers must reflect Gemini alone, never a
+        # Phase 8 gateway fallback to Groq/OpenRouter/HF (see app/graph/state.py).
+        state = await run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex, gemini_only=True)
     finally:
         # Eval turns are throwaway — don't leave them (or, when run() fails
         # mid-turn, an empty orphan row) in the real dev database.

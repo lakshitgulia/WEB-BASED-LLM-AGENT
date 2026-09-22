@@ -57,7 +57,7 @@ def test_openrouter_and_huggingface_both_land_in_the_fallback_tier(mocker):
     models = {e["litellm_params"]["model"] for e in fallback}
     assert models == {OPENROUTER_MODEL, HUGGINGFACE_MODEL}
     assert OPENROUTER_MODEL == "openrouter/nvidia/nemotron-3-super-120b-a12b:free"
-    assert HUGGINGFACE_MODEL == "huggingface/meta-llama/Llama-3.1-8B-Instruct"
+    assert HUGGINGFACE_MODEL == "huggingface/Qwen/Qwen2.5-72B-Instruct"
 
 
 def test_build_router_wires_the_fast_to_fallback_cascade_only(mocker):

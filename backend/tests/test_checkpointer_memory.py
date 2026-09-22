@@ -61,7 +61,7 @@ def test_second_invoke_on_same_thread_id_sees_first_turns_history(mocker):
 
     turn1_prompt = "What are the main applications of quantum computing?"
     turn1_result = asyncio.run(
-        graph.ainvoke({"prompt": turn1_prompt, "session_id": "thread-abc", "turn_id": "turn-1"}, config=config)
+        graph.ainvoke({"prompt": turn1_prompt, "session_id": "thread-abc", "turn_id": "turn-1", "gemini_only": True}, config=config)
     )
 
     # Turn 1: no history yet — contextualization must skip the LLM entirely.
@@ -71,7 +71,7 @@ def test_second_invoke_on_same_thread_id_sees_first_turns_history(mocker):
 
     turn2_prompt = "Which of those is closest to commercial reality right now?"
     turn2_result = asyncio.run(
-        graph.ainvoke({"prompt": turn2_prompt, "session_id": "thread-abc", "turn_id": "turn-2"}, config=config)
+        graph.ainvoke({"prompt": turn2_prompt, "session_id": "thread-abc", "turn_id": "turn-2", "gemini_only": True}, config=config)
     )
 
     # Turn 2: the checkpointer must have carried turn 1's Human+AI messages
@@ -104,7 +104,7 @@ def test_different_thread_ids_do_not_share_history(mocker):
 
     asyncio.run(
         graph.ainvoke(
-            {"prompt": "What are the main applications of quantum computing?", "session_id": "thread-A", "turn_id": "t1"},
+            {"prompt": "What are the main applications of quantum computing?", "session_id": "thread-A", "turn_id": "t1", "gemini_only": True},
             config={"configurable": {"thread_id": "thread-A"}},
         )
     )
@@ -113,7 +113,7 @@ def test_different_thread_ids_do_not_share_history(mocker):
     # thread-A just accumulated.
     result = asyncio.run(
         graph.ainvoke(
-            {"prompt": "Some unrelated question", "session_id": "thread-B", "turn_id": "t1"},
+            {"prompt": "Some unrelated question", "session_id": "thread-B", "turn_id": "t1", "gemini_only": True},
             config={"configurable": {"thread_id": "thread-B"}},
         )
     )

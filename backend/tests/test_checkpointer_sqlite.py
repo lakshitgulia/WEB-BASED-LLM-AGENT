@@ -19,6 +19,7 @@ from langchain_core.embeddings import DeterministicFakeEmbedding
 from app.config import Settings
 from app.main import app
 from app.memory.checkpointer import close_checkpointer, get_checkpointer
+from app.schemas import StandaloneQuery
 from tests.test_checkpointer_memory import RAW_RESULTS, FixedGenerationLLM, RecordingContextLLM
 
 
@@ -27,16 +28,28 @@ def sqlite_backend(mocker, tmp_path):
     """CHECKPOINTER_BACKEND=sqlite against a throwaway file, external
     services faked. Returns the recording contextualization LLM: turn 1 of a
     thread must never call it (no history), a follow-up must.
+
+    These tests deliberately run the REAL, default (gateway-enabled) node
+    path — not gemini_only — since the whole point of this file is "the
+    REAL StateGraph and the REAL FastAPI routes" (see module docstring).
+    So the fake here mocks app.llm_gateway.dispatch.generate_structured
+    (what that default path actually calls), not the old Gemini-only
+    _build_llm seam.
     """
     asyncio.run(close_checkpointer())  # drop any saver cached by an earlier test
     settings = Settings(CHECKPOINTER_BACKEND="sqlite", CHECKPOINTER_SQLITE_PATH=str(tmp_path / "ckpt.db"))
     mocker.patch("app.memory.checkpointer.get_settings", return_value=settings)
     mocker.patch("app.services.search_service.search", return_value=RAW_RESULTS)
     mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
-    mocker.patch("app.services.llm_service._build_llm", return_value=FixedGenerationLLM())
     mocker.patch("app.memory.chat_log.append_message")
+
+    generation_llm = FixedGenerationLLM()
     context_llm = RecordingContextLLM()
-    mocker.patch("app.services.contextualization_service._build_llm", return_value=context_llm)
+
+    def fake_generate_structured(prompt, schema, router=None):
+        return context_llm.invoke(prompt) if schema is StandaloneQuery else generation_llm.invoke(prompt)
+
+    mocker.patch("app.llm_gateway.dispatch.generate_structured", side_effect=fake_generate_structured)
     yield context_llm
     asyncio.run(close_checkpointer())
 

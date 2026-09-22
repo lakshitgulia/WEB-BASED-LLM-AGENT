@@ -74,6 +74,19 @@ def format_sources(chunks) -> str:
     return "\n\n".join(lines)
 
 
+def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> str:
+    """The rendered answer_generation prompt — the single source of this
+    prompt's construction, shared by generate_answer (Gemini-only) and
+    app/llm_gateway/dispatch.py's gateway path (Phase 8), so both send the
+    model the exact same instructions.
+    """
+    return PROMPTS["answer_generation"].format(
+        question=question,
+        keywords=", ".join(keywords) if keywords else "(none extracted)",
+        sources=format_sources(chunks),
+    )
+
+
 def generate_answer(question: str, chunks, keywords: list[str] | None = None, llm=None) -> AnswerWithCitations:
     """Generate a grounded, cited, comprehensive answer from retrieved
     chunks. `keywords` (the extracted-keyword list from graph/state.py) is
@@ -86,9 +99,4 @@ def generate_answer(question: str, chunks, keywords: list[str] | None = None, ll
     from app.services.llm_client import invoke_structured
 
     structured_llm = llm or _build_llm()
-    prompt = PROMPTS["answer_generation"].format(
-        question=question,
-        keywords=", ".join(keywords) if keywords else "(none extracted)",
-        sources=format_sources(chunks),
-    )
-    return invoke_structured(structured_llm, prompt)
+    return invoke_structured(structured_llm, build_prompt(question, chunks, keywords))

@@ -23,7 +23,9 @@ def test_full_pipeline_runs_live_end_to_end():
     session_id = chat_log.ensure_session(title="[live test]")
     try:
         prompt = "What are the main applications of quantum computing?"
-        result = asyncio.run(run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex))
+        # gemini_only=True: this test's purpose is proving REAL Gemini generation
+        # specifically (its whole docstring), not that a gateway fallback happened to work.
+        result = asyncio.run(run(prompt, session_id=session_id, turn_id=uuid.uuid4().hex, gemini_only=True))
     finally:
         chat_log.delete_session(session_id)
 

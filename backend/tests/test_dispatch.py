@@ -7,13 +7,25 @@ from app.llm_gateway import dispatch
 from app.services.gemini_key_pool import Served
 
 
+class _FakeResponse:
+    """Minimal stand-in for a litellm ModelResponse — dispatch.py reads
+    .model (which provider/model actually served the request).
+    """
+
+    def __init__(self, model="fake-fallback-model"):
+        self.model = model
+
+    def __eq__(self, other):
+        return isinstance(other, _FakeResponse) and self.model == other.model
+
+
 class _FakeRouter:
     def __init__(self):
         self.calls = []
 
     def completion(self, **kwargs):
         self.calls.append(kwargs)
-        return "router-response"
+        return _FakeResponse()
 
 
 # --- generate(): the smart/fast split -----------------------------------------------------
@@ -35,7 +47,7 @@ def test_a_smart_prompt_falls_through_to_the_routers_fast_tier_when_every_gemini
 
     result = dispatch.generate("Compare Python and Rust for backend work.", router=router)
 
-    assert result == "router-response"
+    assert result == _FakeResponse()
     assert len(router.calls) == 1
     assert router.calls[0]["model"] == "fast"  # never "smart" -- that tier does not exist in this Router
 
@@ -51,7 +63,7 @@ def test_a_smart_prompt_falls_through_on_any_other_gemini_failure_that_survives_
 
     result = dispatch.generate("Compare Python and Rust for backend work.", router=router)
 
-    assert result == "router-response"
+    assert result == _FakeResponse()
 
 
 def test_a_fast_prompt_skips_gemini_entirely(mocker):
@@ -60,7 +72,7 @@ def test_a_fast_prompt_skips_gemini_entirely(mocker):
 
     result = dispatch.generate("What is water?", router=router)
 
-    assert result == "router-response"
+    assert result == _FakeResponse()
     gemini.assert_not_called()  # a "fast"-scored prompt never even tries Gemini
     assert router.calls[0]["model"] == "fast"
 

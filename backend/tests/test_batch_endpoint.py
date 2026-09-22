@@ -83,7 +83,11 @@ def test_batch_runs_different_sessions_concurrently_with_no_cross_contamination(
     mocker.patch("app.memory.chat_log.append_message")
     mocker.patch("app.services.search_service.search", side_effect=_fake_search)
     mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
-    mocker.patch("app.services.llm_client.build_structured_llm", return_value=TopicAwareFakeLLM())
+    # /chat/batch runs the real, default (gateway-enabled) node path — see
+    # app/llm_gateway/dispatch.py — so the fake belongs at that seam, not
+    # the old Gemini-only llm_client.build_structured_llm.
+    topic_llm = TopicAwareFakeLLM()
+    mocker.patch("app.llm_gateway.dispatch.generate_structured", side_effect=lambda prompt, schema, router=None: topic_llm.invoke(prompt))
 
     response = client.post("/chat/batch", json={"requests": [{"message": topic["prompt"]} for topic in TOPICS]})
 

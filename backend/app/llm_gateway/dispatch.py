@@ -32,17 +32,113 @@ NOT stuck waiting on Gemini specifically — it falls through to the same
 Router "fast" tier a "fast"-scored prompt would have used, so every prompt
 still reaches a real provider.
 
-NOT yet wired into the live pipeline: app/graph/nodes.py still calls
-Gemini directly through llm_client.py, bypassing this module entirely.
-Swapping the pipeline over to this dispatch function is a separate, later
-step, not done here.
+Wired into the live pipeline (Phase 8, 2026-09-22): app/graph/nodes.py's
+generate_node and query_contextualization_node call generate_structured()
+below by default. The direct-Gemini path through llm_client.py is kept and
+used only when a turn is explicitly marked gemini_only (the eval harness,
+backend/eval/run_eval.py — see app/graph/state.py) so a scored run can
+never silently mix in a non-Gemini answer.
 """
+
+import json
+import logging
+
+from langsmith import traceable
 
 from app.core.retry import gemini_retry
 from app.services.gemini_key_pool import get_key_pool
-from app.services.llm_client import build_gemini_chat_client
+from app.services.llm_client import build_gemini_chat_client, build_structured_llm, invoke_structured
 from app.llm_gateway.router_config import build_router
 from app.llm_gateway.tier_selector import select_tier
+
+logger = logging.getLogger(__name__)
+
+
+def _find_json_object(text: str) -> str | None:
+    """The first brace-matched {...} block in `text`, not just the first
+    '{' to the last '}' (a naive greedy regex over-captures when a model's
+    reasoning preamble — some fallback models narrate one, unlike Gemini —
+    itself contains stray braces).
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    for i, ch in enumerate(text[start:], start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None
+
+
+@traceable(name="router_fallback_structured", run_type="chain")
+def _call_router_structured(prompt: str, schema, router):
+    """The fallback leg, as its own traced step — litellm's Router calls are
+    not LangChain Runnables, so unlike the Gemini leg they get no LangSmith
+    span automatically; this makes the fallthrough actually visible in a
+    trace (DPR §6's "confirm LangSmith traces calls made through non-Gemini
+    providers" open item), not just a silent success/failure inside
+    generate_structured's own span.
+
+    The fallback providers (Groq/OpenRouter/HF) have no reliable native
+    structured-output mode through litellm for these models (verified
+    2026-09-22: Groq rejects an auto-derived json_schema; OpenRouter's
+    nemotron and HF's Llama both reject or ignore it) — instead the schema
+    is embedded in a system prompt and the response is parsed as JSON. This
+    is validated the same way real structured output is: schema.model_validate_json
+    raises if it doesn't match, which is a real, visible failure, not a
+    silent bad answer.
+    """
+    schema_json = json.dumps(schema.model_json_schema())
+    system_prompt = (
+        "Reply with ONLY a single JSON object that validates against this JSON Schema, no other text: "
+        + schema_json
+        # Fallback models were observed (2026-09-22) getting nested-object
+        # fields wrong without an explicit warning — e.g. returning
+        # "citations": [1, 2, 3] (bare index numbers) instead of a list of
+        # {"index": ..., "url": ..., "title": ...} objects as the schema
+        # (via $defs/$ref) actually requires.
+        + " Every field that the schema defines as an object or array of "
+        "objects must be a real JSON object with all of ITS OWN required "
+        "properties — never a bare string or number standing in for it."
+    )
+    response = router.completion(
+        model="fast",
+        # Generous: the real answer-generation prompt asks for a comprehensive,
+        # multi-paragraph, multi-citation answer, and some fallback models
+        # (Groq's openai/gpt-oss-20b) burn real completion-token budget on
+        # hidden reasoning before any visible output. Observed live
+        # (2026-09-22): 800 returned EMPTY content (cut off mid-reasoning);
+        # 2048 returned a real ~350-word cited answer truncated mid-JSON
+        # (cut off inside a string value, still invalid). 4096 leaves real
+        # headroom for both the reasoning pass and a full JSON payload.
+        max_tokens=4096,
+        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+    )
+    content = response.choices[0].message.content
+    block = _find_json_object(content) or content
+    return schema.model_validate_json(block), response.model
+
+
+@traceable(name="gateway_generate_structured", run_type="chain")
+def generate_structured(prompt: str, schema, router=None):
+    """Structured-output counterpart to generate(): Gemini first (identical
+    code path to the pre-gateway pipeline — build_structured_llm +
+    invoke_structured, unchanged, so a Gemini success behaves exactly as it
+    always has), falling through to the Router on any failure that survives
+    Gemini's own retries. @traceable so both attempts (and which one served
+    the request) are visible in a trace, not just the outer LangGraph node.
+    """
+    try:
+        return invoke_structured(build_structured_llm(schema), prompt)
+    except Exception as exc:
+        logger.warning("Gemini generation unavailable (%s); falling through to the gateway's cloud Router.", type(exc).__name__)
+    result, served_by = _call_router_structured(prompt, schema, router or build_router())
+    logger.info("Gateway fallback served by %s.", served_by)
+    return result
 
 
 @gemini_retry
@@ -56,6 +152,13 @@ def _call_gemini(prompt: str) -> str:
     return get_key_pool().call(lambda api_key: build_gemini_chat_client(api_key).invoke(prompt).content).value
 
 
+@traceable(name="router_fallback_plain", run_type="chain")
+def _call_router(prompt: str, router, **completion_kwargs):
+    response = router.completion(model="fast", messages=[{"role": "user", "content": prompt}], **completion_kwargs)
+    return response, response.model
+
+
+@traceable(name="gateway_generate", run_type="chain")
 def generate(prompt: str, router=None, **completion_kwargs):
     """Send `prompt` through the gateway. "smart" (select_tier) tries
     Gemini first; any failure that survives gemini_retry's own retries
@@ -68,7 +171,8 @@ def generate(prompt: str, router=None, **completion_kwargs):
     if tier == "smart":
         try:
             return _call_gemini(prompt)
-        except Exception:
-            pass  # every retry exhausted or the day's quota is spent — fall through to the cloud Router
-    router = router or build_router()
-    return router.completion(model="fast", messages=[{"role": "user", "content": prompt}], **completion_kwargs)
+        except Exception as exc:
+            logger.warning("Gemini generation unavailable (%s); falling through to the gateway's cloud Router.", type(exc).__name__)
+    response, served_by = _call_router(prompt, router or build_router(), **completion_kwargs)
+    logger.info("Gateway fallback served by %s.", served_by)
+    return response

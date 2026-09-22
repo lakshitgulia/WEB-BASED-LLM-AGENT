@@ -14,23 +14,34 @@ non-retryable way. Reasoning is in dispatch.py's module docstring and DPR
 (which showed Gemini as ordinary model_list entries) — recorded, not
 silently reworded away.
 
-Scope (Phase 8 kickoff): build the Router and prove each of the 3
-providers it now owns is individually reachable through it
-(tests/test_llm_gateway_live.py). This module is NOT yet wired into the
-graph (app/graph/nodes.py) — generate_node and query_contextualization
-still call Gemini directly through llm_client.py/gemini_key_pool.py.
-Swapping the pipeline over to dispatch.py is a separate, later step, not
-done here.
+Scope (Phase 8): build the Router and prove each of the 3 providers it
+owns is individually reachable through it (tests/test_llm_gateway_live.py
+for raw reachability; app/llm_gateway/dispatch.py's own live verification
+for the actual wired structured-output path). Wired into the graph
+(app/graph/nodes.py) as of Phase 8's wiring step — see dispatch.py's
+module docstring.
 
-Two model IDs were corrected from the DPR's original text during Phase 8
-kickoff (2026-09-21/22 — see DPR §6 revision history for the check that
-found each dead):
+Three model IDs were corrected from the DPR's original text, each found
+dead or non-compliant by a real live call (see DPR §6 revision history):
   - Groq: openai/gpt-oss-20b replaces groq/llama-3.3-70b-versatile, which
     returned model_not_found on this account (retired from Groq's catalog).
   - OpenRouter: nvidia/nemotron-3-super-120b-a12b:free replaces
     meta-llama/llama-3.3-70b-instruct:free, which had zero live serving
     endpoints. Re-verified genuinely free (price 0/0) and live with a real
     response immediately before this change.
+  - Hugging Face: Qwen/Qwen2.5-72B-Instruct replaces
+    meta-llama/Llama-3.1-8B-Instruct (2026-09-22) — the Llama model was
+    reachable but, verified live through the actual wired dispatch path
+    (not just a raw "reply with pong" reachability check), consistently
+    echoed the JSON Schema itself back instead of filling it in, even
+    after a strengthened anti-echo instruction. Qwen2.5-72B-Instruct
+    passed the same live structured-output check (both StandaloneQuery
+    and the nested-object AnswerWithCitations schema) on the first
+    attempt, with the identical schema-in-prompt technique, no prompt
+    tricks. Confirmed genuinely free: this account is not HF Pro
+    (`isPro: false` on `/api/whoami-v2`) and the call succeeded with no
+    payment-required error, via HF's standard free Inference Providers
+    routing (novita/deepinfra), the same mechanism the prior model used.
 """
 
 from litellm import Router
@@ -48,7 +59,7 @@ _COOLDOWN_TIME = 30
 
 GROQ_MODEL = "groq/openai/gpt-oss-20b"
 OPENROUTER_MODEL = "openrouter/nvidia/nemotron-3-super-120b-a12b:free"
-HUGGINGFACE_MODEL = "huggingface/meta-llama/Llama-3.1-8B-Instruct"
+HUGGINGFACE_MODEL = "huggingface/Qwen/Qwen2.5-72B-Instruct"
 
 
 def build_model_list() -> list[dict]:

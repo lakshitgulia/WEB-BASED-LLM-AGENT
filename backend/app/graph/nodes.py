@@ -1,7 +1,8 @@
 import re
 
 from app.graph.state import GraphState
-from app.schemas import Citation, consulted_sources
+from app.llm_gateway import dispatch
+from app.schemas import AnswerWithCitations, Citation, StandaloneQuery, consulted_sources
 from app.services import (
     contextualization_service,
     embedding_service,
@@ -16,7 +17,22 @@ _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 
 def query_contextualization_node(state: GraphState) -> dict:
-    standalone_query = contextualization_service.contextualize(state["prompt"], state.get("chat_history", []))
+    """`gemini_only` (the eval harness only, DPR-scored runs — see
+    app/graph/state.py) uses contextualization_service directly, unchanged,
+    Gemini-only. Real traffic goes through the Phase 8 gateway
+    (app/llm_gateway/dispatch.py): Gemini first, falling through to
+    Groq/OpenRouter/HF only if every Gemini key fails — the same skip-when-
+    no-history shortcut applies either way, since there's nothing to
+    contextualize against on a session's first turn.
+    """
+    chat_history = state.get("chat_history", [])
+    if not chat_history:
+        return {"standalone_query": state["prompt"]}
+    if state.get("gemini_only"):
+        standalone_query = contextualization_service.contextualize(state["prompt"], chat_history)
+    else:
+        prompt = contextualization_service.build_prompt(state["prompt"], chat_history)
+        standalone_query = dispatch.generate_structured(prompt, StandaloneQuery).standalone_query
     return {"standalone_query": standalone_query}
 
 
@@ -27,7 +43,12 @@ def keyword_extraction_node(state: GraphState) -> dict:
 def web_search_node(state: GraphState) -> dict:
     # Don't spend Tavily/embedding quota on a turn whose final answer can't
     # be generated: refuse now if today's generation budget is already spent.
-    llm_client.ensure_generation_capacity()
+    # Only for gemini_only (the eval harness) — real traffic can still be
+    # served by the gateway's Groq/OpenRouter/HF fallback even when every
+    # Gemini key is exhausted, so refusing early here would wrongly reject
+    # a turn the gateway could actually still answer.
+    if state.get("gemini_only"):
+        llm_client.ensure_generation_capacity()
     return {"raw_results": search_service.search(state["standalone_query"])}
 
 
@@ -51,7 +72,19 @@ def chunk_embed_retrieve_node(state: GraphState) -> dict:
 
 
 def generate_node(state: GraphState) -> dict:
-    result = llm_service.generate_answer(state["standalone_query"], state["retrieved_chunks"], keywords=state["keywords"])
+    """`gemini_only` (the eval harness — see app/graph/state.py) calls
+    llm_service.generate_answer directly, unchanged, Gemini-only: a scored
+    run must never silently mix in a Groq/OpenRouter/HF answer. Real
+    traffic goes through the Phase 8 gateway (app/llm_gateway/dispatch.py):
+    identical Gemini call on success (same build_structured_llm +
+    invoke_structured code path), falling through to the cloud Router only
+    when every Gemini key fails.
+    """
+    if state.get("gemini_only"):
+        result = llm_service.generate_answer(state["standalone_query"], state["retrieved_chunks"], keywords=state["keywords"])
+    else:
+        prompt = llm_service.build_prompt(state["standalone_query"], state["retrieved_chunks"], keywords=state["keywords"])
+        result = dispatch.generate_structured(prompt, AnswerWithCitations)
     return {"answer": result.answer, "citations": result.citations}
 
 

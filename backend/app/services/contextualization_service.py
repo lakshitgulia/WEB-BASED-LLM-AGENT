@@ -57,6 +57,18 @@ def format_history(messages: list[BaseMessage]) -> str:
     return "\n".join(lines)
 
 
+def build_prompt(prompt: str, chat_history: list[BaseMessage]) -> str:
+    """The rendered contextualize prompt — the single source of this
+    prompt's construction, shared by contextualize (Gemini-only) and
+    app/llm_gateway/dispatch.py's gateway path (Phase 8). Callers with no
+    chat_history should skip the LLM call entirely (see contextualize
+    below) rather than call this — there is nothing to contextualize
+    against on a session's first turn.
+    """
+    trimmed = trim_chat_history(chat_history)
+    return PROMPTS["contextualize"].format(history=format_history(trimmed), question=prompt)
+
+
 def contextualize(prompt: str, chat_history: list[BaseMessage], llm=None) -> str:
     """Rewrite `prompt` into a standalone question using recent chat history,
     or return it unchanged if it's already self-contained.
@@ -70,8 +82,7 @@ def contextualize(prompt: str, chat_history: list[BaseMessage], llm=None) -> str
 
     from app.services.llm_client import invoke_structured
 
-    trimmed = trim_chat_history(chat_history)
     structured_llm = llm or _build_llm()
-    rendered_prompt = PROMPTS["contextualize"].format(history=format_history(trimmed), question=prompt)
+    rendered_prompt = build_prompt(prompt, chat_history)
     result = invoke_structured(structured_llm, rendered_prompt)
     return result.standalone_query

@@ -123,7 +123,7 @@ def test_pipeline_drops_irrelevant_results_before_embedding_and_maps_citations_t
     graph = build_graph(InMemorySaver())
     config = {"configurable": {"thread_id": thread_id}}
     result = asyncio.run(
-        graph.ainvoke({"prompt": QUERY, "session_id": thread_id, "turn_id": "turn-1"}, config=config)
+        graph.ainvoke({"prompt": QUERY, "session_id": thread_id, "turn_id": "turn-1", "gemini_only": True}, config=config)
     )
 
     # --- ranking actually happened ---

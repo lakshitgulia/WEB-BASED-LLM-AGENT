@@ -52,10 +52,14 @@ async def get_graph():
     return _compiled[1]
 
 
-async def run(prompt: str, session_id: str, turn_id: str) -> GraphState:
+async def run(prompt: str, session_id: str, turn_id: str, gemini_only: bool = False) -> GraphState:
+    """`gemini_only=True` is for the eval harness only — see
+    app/graph/state.py. Real traffic (app/core/concurrency.py) always uses
+    the default, which goes through the Phase 8 gateway.
+    """
     graph = await get_graph()
     config = {"configurable": {"thread_id": session_id}}
     return await graph.ainvoke(
-        {"prompt": prompt, "session_id": session_id, "turn_id": turn_id},
+        {"prompt": prompt, "session_id": session_id, "turn_id": turn_id, "gemini_only": gemini_only},
         config=config,
     )
