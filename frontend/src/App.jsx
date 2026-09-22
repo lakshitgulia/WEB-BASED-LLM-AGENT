@@ -15,6 +15,7 @@ export default function App() {
     errorFor,
     errorMessage,
     sendMessage,
+    sendAttachment,
     stopGenerating,
     retry,
     newChat,
@@ -25,6 +26,7 @@ export default function App() {
   } = useChat();
 
   const [input, setInput] = useState("");
+  const [file, setFile] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const isGenerating = Boolean(statusText);
 
@@ -34,9 +36,16 @@ export default function App() {
 
   function handleSend(text) {
     const message = (text ?? input).trim();
-    if (!message || isGenerating) return;
+    if (isGenerating) return;
+    if (!message && !file) return; // file-only submission is valid; empty-both is not
     setInput("");
-    sendMessage(message);
+    if (file) {
+      const attachedFile = file;
+      setFile(null);
+      sendAttachment(message, attachedFile);
+    } else {
+      sendMessage(message);
+    }
   }
 
   function handleNewChat() {
@@ -81,6 +90,8 @@ export default function App() {
           onSend={() => handleSend()}
           isGenerating={isGenerating}
           onStop={stopGenerating}
+          file={file}
+          onFileChange={setFile}
         />
       </main>
     </div>

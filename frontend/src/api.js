@@ -93,3 +93,32 @@ export async function streamChat(message, sessionId, { signal, onStatus } = {}) 
   }
   throw new Error("Stream ended without a final result");
 }
+
+/**
+ * POST /chat/attachment — multipart file upload (`FormData`, not JSON, so
+ * this can't reuse `request()`). Plain request/response, unlike
+ * `/chat/stream`: no SSE, no `onStatus` callback, just a single resolved
+ * result. `message` may be an empty string — a file-only submission with no
+ * query text is a valid, first-class case here, not an error.
+ *
+ * Resolves with the same shape `streamChat` does
+ * (`{answer, citations, sources_consulted, session_id}`), plus
+ * `ingested_via` ("docling" | "colpali_vision" | null). Throws on a non-OK
+ * response or `signal` abort (AbortError), same as `streamChat`.
+ */
+export async function sendAttachment(file, message, sessionId, { signal } = {}) {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("message", message ?? "");
+  if (sessionId) formData.append("session_id", sessionId);
+
+  const res = await fetch(`${API_BASE}/chat/attachment`, {
+    method: "POST",
+    body: formData,
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`POST /chat/attachment failed: ${res.status}`);
+  }
+  return res.json();
+}

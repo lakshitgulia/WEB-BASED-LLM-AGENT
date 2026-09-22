@@ -33,6 +33,11 @@ redis==8.1.0
 # Backend API
 fastapi==0.141.1
 uvicorn[standard]==0.52.4
+# multipart/form-data parsing for POST /chat/attachment's UploadFile + Form fields
+python-multipart==0.0.32
+
+# Phase 9 Workstream A: text extraction from uploaded documents (DPR §20)
+docling==2.129.0
 
 # Config & secrets
 pydantic-settings==2.15.0

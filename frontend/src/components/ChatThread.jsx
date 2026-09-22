@@ -20,7 +20,7 @@ export default function ChatThread({ messages, statusText, errorFor, errorMessag
       <div className="mx-auto max-w-3xl space-y-8">
         {messages.map((message) =>
           message.role === "user" ? (
-            <UserMessage key={message.id} content={message.content} />
+            <UserMessage key={message.id} content={message.content} attachmentName={message.attachmentName} />
           ) : (
             <AssistantMessage
               key={message.id}
@@ -28,6 +28,7 @@ export default function ChatThread({ messages, statusText, errorFor, errorMessag
               content={message.content}
               citations={message.citations}
               sourcesConsulted={message.sourcesConsulted}
+              ingestedVia={message.ingestedVia}
             />
           )
         )}

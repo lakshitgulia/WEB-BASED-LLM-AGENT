@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import {
   streamChat,
+  sendAttachment as apiSendAttachment,
   listSessions as apiListSessions,
   getSessionHistory,
   renameSession as apiRenameSession,
@@ -93,6 +94,63 @@ export default function useChat() {
     [currentSessionId, refreshSessions]
   );
 
+  // Mirrors runTurn's bookkeeping (optimistic message, session-id bootstrap,
+  // error handling) but posts to the non-streaming /chat/attachment endpoint
+  // instead of /chat/stream. `text` may be "" — a file-only turn.
+  const sendAttachment = useCallback(
+    async (text, file) => {
+      setErrorFor(null);
+      setErrorMessage(null);
+      setMessages((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), role: "user", content: text, attachmentName: file.name },
+      ]);
+      setStatusText("Reading your attachment…"); // no SSE here, so just one static status while in flight
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        const response = await apiSendAttachment(file, text, currentSessionId, { signal: controller.signal });
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            content: response.answer,
+            citations: toDisplayCitations(response.citations),
+            sourcesConsulted: toDisplaySources(response.sources_consulted),
+            ingestedVia: response.ingested_via ?? null,
+          },
+        ]);
+
+        if (!currentSessionId) setCurrentSessionId(response.session_id);
+        const list = await refreshSessions();
+        if (!currentSessionId) {
+          setCurrentTitle(list?.find((session) => session.id === response.session_id)?.title ?? null);
+        }
+      } catch (err) {
+        if (err.name === "AbortError") {
+          // User-initiated stop — not a failure, no error card.
+        } else {
+          // Retry can't re-attach the file (it's already gone from the file
+          // picker by the time an error card could show a Retry button), so
+          // this always takes ErrorMessage's non-retryable branch — the same
+          // mechanism runTurn uses for daily_quota_exhausted.
+          setErrorFor(text || file.name);
+          setErrorMessage(
+            err.code === "daily_quota_exhausted" ? err.message : "Couldn't process the attachment. Please attach it again."
+          );
+        }
+      } finally {
+        setStatusText(null);
+        abortRef.current = null;
+      }
+    },
+    [currentSessionId, refreshSessions]
+  );
+
   const stopGenerating = useCallback(() => {
     abortRef.current?.abort();
   }, []);
@@ -127,6 +185,7 @@ export default function useChat() {
         content: m.content,
         citations: m.role === "assistant" ? toDisplayCitations(m.citations) : undefined,
         sourcesConsulted: m.role === "assistant" ? toDisplaySources(m.sources_consulted) : undefined,
+        ingestedVia: m.role === "assistant" ? m.ingested_via ?? null : undefined,
       }))
     );
     setCurrentSessionId(id);
@@ -165,6 +224,7 @@ export default function useChat() {
     errorFor,
     errorMessage,
     sendMessage: runTurn,
+    sendAttachment,
     stopGenerating,
     retry,
     newChat,

@@ -3,6 +3,7 @@ import uuid
 
 from app.config import get_settings
 from app.graph.pipeline import run
+from app.graph.state import AttachmentInput
 from app.memory import chat_log
 from app.schemas import ChatRequest, ChatResponse, consulted_sources
 
@@ -47,6 +48,30 @@ async def run_chat_turn(request: ChatRequest) -> ChatResponse:
         citations=result["citations"],
         sources_consulted=consulted_sources(result["ranked_results"]),
         session_id=session_id,
+    )
+
+
+async def run_attachment_chat_turn(message: str, session_id: str | None, attachment: AttachmentInput) -> ChatResponse:
+    """Phase 9 Workstream A — the POST /chat/attachment counterpart to
+    run_chat_turn above. Deliberately thin: it reuses begin_turn/abort_turn
+    and graph/pipeline.py::run() exactly as run_chat_turn does, the only
+    difference being the `attachment` passed through to run() and
+    `ingested_via` read back out of the result, so the two entrypoints never
+    duplicate the actual graph-invocation logic.
+    """
+    request = ChatRequest(message=message, session_id=session_id)
+    session_id, turn_id, is_new_session = begin_turn(request)
+    try:
+        result = await run(request.message, session_id=session_id, turn_id=turn_id, attachment=attachment)
+    except Exception:
+        abort_turn(session_id, is_new_session)
+        raise
+    return ChatResponse(
+        answer=result["answer"],
+        citations=result["citations"],
+        sources_consulted=consulted_sources(result["ranked_results"]),
+        session_id=session_id,
+        ingested_via=result.get("ingested_via"),
     )
 
 

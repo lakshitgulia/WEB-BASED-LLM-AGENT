@@ -56,6 +56,11 @@ class ChatResponse(BaseModel):
     citations: list[Citation]
     sources_consulted: list[SourceConsulted]
     session_id: str
+    # Phase 9 Workstream A: "docling" / "colpali_vision" on POST
+    # /chat/attachment, populated from that turn's graph state. Stays None
+    # (the backward-compatible default) on /chat, /chat/stream, and
+    # /chat/batch, which never touch an attachment.
+    ingested_via: str | None = None
 
 
 class ChatBatchRequest(BaseModel):

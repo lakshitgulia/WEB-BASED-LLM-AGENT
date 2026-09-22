@@ -151,6 +151,30 @@ class Settings(BaseSettings):
     # standalone query text (DPR §8).
     SEARCH_CACHE_TTL_SECONDS: int = 3600
 
+    # Base URL of the standalone host-side ColPali process (Phase 9
+    # Workstream B, DPR §20.4/v12) — a developer-machine-only sidecar, never
+    # started by docker-compose, never present in a deployed environment.
+    # `app/services/colpali_service.py` is the only reader. Defaults to
+    # `host.docker.internal`, matching how a Dockerized backend reaches a
+    # process on its host machine; override to http://localhost:8077 in
+    # .env when running the backend itself directly on the Mac (outside
+    # Docker) instead. Port 8077 is colpali_host/main.py's fixed port — see
+    # colpali_host/README.md for why that port was chosen.
+    COLPALI_SERVICE_URL: str = "http://host.docker.internal:8077"
+
+    # Phase 9 Workstream A (DPR §20.2 pseudocode): below this average
+    # characters-per-page, Docling's plain text extraction is treated as
+    # too poor to answer from and app/graph/nodes.py::docling_extract_node
+    # falls back to the ColPali vision path instead. DPR does not pin an
+    # exact number, so this picks a conservative floor: a genuinely
+    # text-based page (even a sparse one — a title page, a short memo)
+    # comfortably clears a few hundred characters, while a scanned/
+    # image-only page with no real text layer extracts to roughly zero.
+    # 100 sits well below normal prose density (a typical prose page is
+    # 1500-3000+ chars) so it only triggers on pages that are genuinely
+    # near-blank of extractable text, not merely short.
+    MIN_CHARS_PER_PAGE_THRESHOLD: int = 100
+
     @property
     def gemini_api_keys(self) -> list[str]:
         """The configured Gemini keys: GOOGLE_API_KEY first, then GEMINI_API_KEY_<N>

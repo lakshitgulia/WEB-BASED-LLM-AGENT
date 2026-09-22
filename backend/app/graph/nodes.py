@@ -4,7 +4,9 @@ from app.graph.state import GraphState
 from app.llm_gateway import dispatch
 from app.schemas import AnswerWithCitations, Citation, StandaloneQuery, consulted_sources
 from app.services import (
+    colpali_service,
     contextualization_service,
+    docling_service,
     embedding_service,
     keyword_extraction,
     llm_client,
@@ -14,6 +16,61 @@ from app.services import (
 )
 
 _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+
+# DPR §20.4/§18: the two ColPali-unavailable degradation notices must stay
+# genuinely distinct — never a generic error — so the user can tell a
+# structural (non-Mac) limitation from a fixable (service not started) one.
+_COLPALI_NOTICE_BY_REASON = {
+    "non_mac": (
+        "Full support for scanned/image-based documents requires a Mac-only feature not "
+        "available in this environment; extraction was attempted but may be incomplete."
+    ),
+    "service_not_running": (
+        "Full scanned-document support needs the local ColPali service — please start it "
+        "and try again. Showing best-effort extraction for now."
+    ),
+}
+
+
+def docling_extract_node(state: GraphState) -> dict:
+    """DPR §20.1/§20.2/§20.4 — always the first node on an attachment turn
+    (see app/graph/pipeline.py::_route_from_start). Runs Docling on the
+    uploaded file; if the extracted text clears the quality threshold, uses
+    it directly. Otherwise falls back to ColPali's vision description, and
+    if ColPali itself is unavailable, degrades to Docling's own (possibly
+    poor) text rather than refusing — the system never refuses on this path,
+    it only ever degrades with an honest, reason-specific notice.
+
+    NOT yet consumed downstream: `extracted_content`/`ingested_via` just sit
+    in state after this node runs. query_contextualization -> ... ->
+    generate proceed exactly as they do today, unaware any of this
+    happened — wiring extracted_content into intent classification and
+    doc/web routing is Workstream C/D/E/F's job, not this one's.
+    """
+    attachment = state["attachment"]
+    docling_result = docling_service.extract(attachment["data"], attachment["filename"])
+
+    if docling_result.quality_ok:
+        return {
+            "extracted_content": docling_result.text,
+            "ingested_via": "docling",
+            "extraction_notice": None,
+        }
+
+    try:
+        vision_description = colpali_service.describe_scanned_document(attachment["data"], attachment["filename"])
+    except colpali_service.ColPaliUnavailable as exc:
+        return {
+            "extracted_content": docling_result.text,
+            "ingested_via": "docling",
+            "extraction_notice": _COLPALI_NOTICE_BY_REASON[exc.reason],
+        }
+
+    return {
+        "extracted_content": vision_description,
+        "ingested_via": "colpali_vision",
+        "extraction_notice": None,
+    }
 
 
 def query_contextualization_node(state: GraphState) -> dict:

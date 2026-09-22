@@ -1,4 +1,4 @@
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -6,6 +6,17 @@ from langgraph.graph.message import add_messages
 from app.schemas import Citation
 from app.services.embedding_service import RetrievedChunk
 from app.services.search_service import SearchResult
+
+
+class AttachmentInput(TypedDict):
+    """The raw upload the endpoint hands the graph (DPR §10/§20.1) — set by
+    POST /chat/attachment before graph.ainvoke; absent/None for every other
+    (text-only) turn.
+    """
+
+    filename: str
+    content_type: str
+    data: bytes
 
 
 class GraphState(TypedDict, total=False):
@@ -18,6 +29,20 @@ class GraphState(TypedDict, total=False):
     # different model's answer. False (default) for real traffic, which goes
     # through app/llm_gateway/dispatch.py normally. See app/graph/nodes.py.
     gemini_only: bool
+    # Phase 9 Workstream A: set by the endpoint before graph.ainvoke when
+    # this turn has an uploaded file; absent/None for a normal text-only
+    # turn. Routes START -> docling_extract instead of straight into
+    # query_contextualization (see app/graph/pipeline.py::_route_from_start).
+    attachment: AttachmentInput | None
+    # Set by docling_extract_node (app/graph/nodes.py). Not yet consumed by
+    # anything downstream in this workstream — see that node's docstring.
+    extracted_content: str
+    ingested_via: Literal["docling", "colpali_vision"]
+    # Set ONLY when ColPali was needed but unavailable (DPR §20.4) and
+    # docling_extract_node degraded to Docling's own (possibly poor) text
+    # instead of refusing. None/absent on every other turn, including a
+    # clean docling or a successful colpali_vision extraction.
+    extraction_notice: str | None
     chat_history: Annotated[list[BaseMessage], add_messages]
     standalone_query: str
     keywords: list[str]

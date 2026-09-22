@@ -1,12 +1,13 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.core.concurrency import run_batch, run_chat_turn
+from app.core.concurrency import run_attachment_chat_turn, run_batch, run_chat_turn
 from app.core.rate_limiter import DailyQuotaExceeded
 from app.core.streaming import stream_chat_turn
+from app.graph.state import AttachmentInput
 from app.memory import chat_log
 from app.memory.checkpointer import close_checkpointer, get_checkpointer
 from app.schemas import ChatBatchRequest, ChatRequest, ChatResponse, MessageOut, SessionOut, SessionRename
@@ -52,6 +53,27 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 @app.post("/chat/batch", response_model=list[ChatResponse])
 async def chat_batch(batch: ChatBatchRequest) -> list[ChatResponse]:
     return await run_batch(batch.requests)
+
+
+@app.post("/chat/attachment", response_model=ChatResponse)
+async def chat_attachment(
+    file: UploadFile = File(...),
+    message: str = Form(default=""),
+    session_id: str | None = Form(default=None),
+) -> ChatResponse:
+    """DPR §10's Phase 9 open item, resolved: a new, additive route for a
+    file-attachment turn. Empty `message` is valid (DPR §20.2's no-prompt
+    flow — a later workstream's job to fully route; this endpoint only
+    needs to accept and thread it through). Does not touch /chat,
+    /chat/stream, or /chat/batch.
+    """
+    data = await file.read()
+    attachment: AttachmentInput = {
+        "filename": file.filename or "",
+        "content_type": file.content_type or "application/octet-stream",
+        "data": data,
+    }
+    return await run_attachment_chat_turn(message, session_id, attachment)
 
 
 @app.get("/sessions", response_model=list[SessionOut])

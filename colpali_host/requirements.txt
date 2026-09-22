@@ -1,0 +1,29 @@
+# Standalone host-side ColPali retrieval service (DPR §20.4/§21.2, v12).
+# This venv is entirely separate from backend/requirements.txt on purpose —
+# it only exists on a developer's Apple Silicon Mac, never inside Docker,
+# never in a deployed environment. See README.md.
+
+# Unpinned upstream, pinned here to the exact version live-verified on this
+# host: colpali-engine==0.3.18 requires torch>=2.2.0,<2.14.0; torch has no
+# Python 3.13 wheel at 2.5.1 (the version originally sketched in DPR v9),
+# so this project unpins and verifies a version inside that range instead.
+# 2.13.0 was live-verified this session: MPS built, MPS available, a real
+# tensor op on the "mps" device succeeded (see README.md's verification
+# transcript).
+torch==2.13.0
+
+# ColPali / ColQwen late-interaction visual retrieval.
+colpali-engine==0.3.18
+
+# Minimal web framework, consistent with the main backend's stack
+# (backend/requirements.txt already uses fastapi + uvicorn).
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+# Required by FastAPI/Starlette to parse multipart file uploads.
+python-multipart==0.0.20
+
+# PDF page rasterization. pypdfium2 ships its own PDFium binary (no system
+# poppler dependency, unlike pdf2image) -- one less manual setup step on a
+# developer machine for a service that is already a manual setup step.
+pypdfium2==4.30.0
+Pillow==11.3.0
