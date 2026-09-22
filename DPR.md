@@ -33,7 +33,7 @@
 
 This project builds a **conversational, web-grounded question-answering system** — a Gemini-style assistant that, for any user prompt, extracts keywords, performs live web search, retrieves and ranks the most relevant results, chunks and embeds their content, retrieves the most relevant passages, and generates a grounded answer with explicit source citations. Unlike a static RAG system over a fixed document set, retrieval here happens **live against the open web on every query**, which is the core technical challenge and the main evaluation focus of this project.
 
-Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, 2 keys) + Groq + OpenRouter + Hugging Face**, with a **local Ollama 3B model as absolute last resort**, behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
+Two capabilities are treated as first-class requirements rather than add-ons: **multi-request concurrency** and **conversational memory**. The system is built on **LangChain + LangGraph** for orchestration, **LangSmith** for observability, **Google Gemini (pooled, however many keys are configured — currently 5) + Groq + OpenRouter + Hugging Face**, with a **local Ollama 3B model as absolute last resort**, behind a **LiteLLM Router** for reasoning and generation, **Tavily** for web search, and **Chroma** as the vector store. The frontend is a **custom React application** built from a Google Stitch design.
 
 **Multi-modal input (v4/v5):** uploaded PDFs/images are handled by a **Docling-first, ColPali-fallback** hybrid — both implemented as ordinary conditional nodes inside the *same* `StateGraph` already powering the text pipeline, not a separate agent framework.
 
@@ -144,7 +144,7 @@ def generate(prompt):
 - Embeddings remain a direct Gemini call, not gateway-routed.
 - Open item: confirm LangSmith traces calls made through non-Gemini providers — not yet verified.
 
-**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Two keys pool into ~40/day since each comes from a separate Google Cloud project. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
+**Real quota math:** the actual Gemini free-tier limit is **20 `generateContent` calls per day per model, per Google Cloud project**, not per-minute. Keys pool into roughly (number configured) × 20/day since each comes from a separate Google Cloud project — currently 5 keys, ~100/day. `config.py`'s existing `GENERATION_QUOTA_PER_MINUTE` limiter needs a per-day limiter added — tracked as a Phase 7 item.
 
 **Local Ollama 3B — absolute last-resort fallback tier:** a locally-installed **Ollama 3B parameter model**, appended *behind* the entire cloud chain, for two call sites: the intent classifier (prompt-present turns only, §20.2) and the main answer-generation call.
 
