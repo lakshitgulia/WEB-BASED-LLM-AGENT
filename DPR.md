@@ -123,8 +123,8 @@ Not started as of this revision (Phase 8, §16) — none of the provider keys be
 model_list = [
     {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_1"), "rpm": 15, "tpm": 1_000_000}},
     {"model_name": "smart", "litellm_params": {"model": "gemini/gemini-3.6-flash", "api_key": os.getenv("GEMINI_API_KEY_2"), "rpm": 15, "tpm": 1_000_000}},
-    {"model_name": "fast", "litellm_params": {"model": "groq/llama-3.3-70b-versatile", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
-    {"model_name": "fallback", "litellm_params": {"model": "openrouter/meta-llama/llama-3.3-70b-instruct:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
+    {"model_name": "fast", "litellm_params": {"model": "groq/openai/gpt-oss-20b", "api_key": os.getenv("GROQ_API_KEY"), "rpm": 30, "tpm": 10000}},
+    {"model_name": "fallback", "litellm_params": {"model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free", "api_key": os.getenv("OPENROUTER_API_KEY"), "rpm": 20}},
     {"model_name": "fallback", "litellm_params": {"model": "huggingface/meta-llama/Llama-3.1-8B-Instruct", "api_key": os.getenv("HUGGINGFACE_API_KEY")}},
 ]
 
