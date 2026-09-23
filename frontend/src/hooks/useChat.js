@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import {
   streamChat,
   sendAttachment as apiSendAttachment,
+  resumeChat as apiResumeChat,
   listSessions as apiListSessions,
   getSessionHistory,
   renameSession as apiRenameSession,
@@ -17,6 +18,30 @@ function toDisplaySources(sourcesConsulted) {
     .slice()
     .sort((a, b) => a.rank - b.rank)
     .map((s) => ({ rank: s.rank, url: s.url, title: s.title }));
+}
+
+// Shared by sendAttachment and resolveChoice: turns a ChatResponse into
+// the one message the timeline appends next — a paused "choice" card (DPR
+// §20.6/v11's two binary asks share this same {question, options} shape;
+// see app/schemas.py::ChatChoicePrompt) or a normal completed answer.
+function toResponseMessage(response) {
+  if (response.awaiting_choice) {
+    return {
+      id: crypto.randomUUID(),
+      role: "choice",
+      question: response.awaiting_choice.question,
+      options: response.awaiting_choice.options,
+      resolvedChoice: null,
+    };
+  }
+  return {
+    id: crypto.randomUUID(),
+    role: "assistant",
+    content: response.answer,
+    citations: toDisplayCitations(response.citations),
+    sourcesConsulted: toDisplaySources(response.sources_consulted),
+    ingestedVia: response.ingested_via ?? null,
+  };
 }
 
 export default function useChat() {
@@ -113,18 +138,11 @@ export default function useChat() {
       try {
         const response = await apiSendAttachment(file, text, currentSessionId, { signal: controller.signal });
 
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: response.answer,
-            citations: toDisplayCitations(response.citations),
-            sourcesConsulted: toDisplaySources(response.sources_consulted),
-            ingestedVia: response.ingested_via ?? null,
-          },
-        ]);
+        setMessages((prev) => [...prev, toResponseMessage(response)]);
 
+        // A paused turn still has a real session_id (the thread the pause
+        // lives on) — bootstrap it exactly as a completed turn would, so
+        // resolveChoice below has a session_id to resume.
         if (!currentSessionId) setCurrentSessionId(response.session_id);
         const list = await refreshSessions();
         if (!currentSessionId) {
@@ -146,6 +164,33 @@ export default function useChat() {
       } finally {
         setStatusText(null);
         abortRef.current = null;
+      }
+    },
+    [currentSessionId, refreshSessions]
+  );
+
+  // Answers a pending "choice" message (Phase 9 Workstream H) by posting
+  // the user's pick to the real POST /chat/resume and continuing that SAME
+  // turn. `messageId` identifies which choice card was answered, not which
+  // session — resume always targets currentSessionId, the thread the ask
+  // is paused on (set when the pausing response first arrived).
+  const resolveChoice = useCallback(
+    async (messageId, choice) => {
+      setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, isResolving: true, error: null } : m)));
+
+      try {
+        const response = await apiResumeChat(currentSessionId, choice);
+        setMessages((prev) => [
+          ...prev.map((m) => (m.id === messageId ? { ...m, resolvedChoice: choice, isResolving: false } : m)),
+          toResponseMessage(response),
+        ]);
+        refreshSessions();
+      } catch {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId ? { ...m, isResolving: false, error: "Couldn't send your choice. Please try again." } : m
+          )
+        );
       }
     },
     [currentSessionId, refreshSessions]
@@ -225,6 +270,7 @@ export default function useChat() {
     errorMessage,
     sendMessage: runTurn,
     sendAttachment,
+    resolveChoice,
     stopGenerating,
     retry,
     newChat,
