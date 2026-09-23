@@ -4,6 +4,7 @@ DPR §6 "option (c)", decided 2026-09-22). No live calls, no key required.
 
 from app.core.rate_limiter import DailyQuotaExceeded
 from app.llm_gateway import dispatch
+from app.schemas import IntentClassification
 from app.services.gemini_key_pool import Served
 
 
@@ -95,6 +96,72 @@ def test_generate_passes_extra_completion_kwargs_through_to_the_router(mocker):
 
     assert router.calls[0]["max_tokens"] == 5
     assert router.calls[0]["temperature"] == 0.1
+
+
+# --- generate_structured_router_only(): the intent classifier's Gemini-skipping entry point ----
+
+
+class _FakeStructuredResponse:
+    """Minimal stand-in for a litellm ModelResponse carrying JSON content in
+    its message, as _call_router_structured expects to parse.
+    """
+
+    def __init__(self, content: str, model: str = "fake-router-model"):
+        self.choices = [type("Choice", (), {"message": type("Message", (), {"content": content})()})()]
+        self.model = model
+
+
+class _FakeStructuredRouter:
+    def __init__(self, content: str):
+        self._content = content
+        self.calls = []
+
+    def completion(self, **kwargs):
+        self.calls.append(kwargs)
+        return _FakeStructuredResponse(self._content)
+
+
+def test_generate_structured_router_only_never_calls_gemini_even_for_a_gemini_eligible_prompt(mocker):
+    """The single most important behavioral guarantee of this workstream
+    (DPR §20.6: "Gemini deliberately skipped to conserve daily quota").
+    Uses a prompt that select_tier() would classify "smart" (Gemini-
+    eligible under generate()/generate_structured()) to prove the skip is
+    unconditional, not just a side effect of tier scoring never firing.
+    """
+    gemini_call = mocker.patch.object(dispatch, "_call_gemini")
+    build_structured_llm = mocker.patch.object(dispatch, "build_structured_llm")
+    invoke_structured = mocker.patch.object(dispatch, "invoke_structured")
+    router = _FakeStructuredRouter('{"intent": "doc_only"}')
+
+    smart_prompt = "Compare and analyze the differences, citing sources -- why do they differ?"
+    assert dispatch.select_tier(smart_prompt) == "smart"  # would try Gemini first under generate_structured()
+
+    result = dispatch.generate_structured_router_only(smart_prompt, IntentClassification, router=router)
+
+    assert result == IntentClassification(intent="doc_only")
+    gemini_call.assert_not_called()
+    build_structured_llm.assert_not_called()
+    invoke_structured.assert_not_called()
+    assert len(router.calls) == 1
+    assert router.calls[0]["model"] == "fast"
+
+
+def test_generate_structured_router_only_parses_and_validates_the_routers_json_reply():
+    router = _FakeStructuredRouter('{"intent": "ambiguous"}')
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "ambiguous"
+
+
+def test_generate_structured_router_only_builds_its_own_router_when_none_is_given(mocker):
+    fake = _FakeStructuredRouter('{"intent": "web_only"}')
+    mocker.patch.object(dispatch, "build_router", return_value=fake)
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification)
+
+    assert result.intent == "web_only"
+    assert len(fake.calls) == 1
 
 
 # --- _call_gemini(): reuses the existing, unmodified key pool -----------------------------

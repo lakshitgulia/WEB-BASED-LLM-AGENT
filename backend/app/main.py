@@ -4,13 +4,27 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.core.concurrency import run_attachment_chat_turn, run_batch, run_chat_turn
+from app.core.concurrency import (
+    NoPendingAmbiguousChoice,
+    run_attachment_chat_turn,
+    run_batch,
+    run_chat_turn,
+    run_resume_chat_turn,
+)
 from app.core.rate_limiter import DailyQuotaExceeded
 from app.core.streaming import stream_chat_turn
 from app.graph.state import AttachmentInput
 from app.memory import chat_log
 from app.memory.checkpointer import close_checkpointer, get_checkpointer
-from app.schemas import ChatBatchRequest, ChatRequest, ChatResponse, MessageOut, SessionOut, SessionRename
+from app.schemas import (
+    ChatBatchRequest,
+    ChatRequest,
+    ChatResponse,
+    ChatResumeRequest,
+    MessageOut,
+    SessionOut,
+    SessionRename,
+)
 
 
 @asynccontextmanager
@@ -74,6 +88,25 @@ async def chat_attachment(
         "data": data,
     }
     return await run_attachment_chat_turn(message, session_id, attachment)
+
+
+@app.post("/chat/resume", response_model=ChatResponse)
+async def chat_resume(request: ChatResumeRequest) -> ChatResponse:
+    """DPR §20.6/v11, Phase 9 Workstream D — resumes a turn that POST
+    /chat/attachment paused on ambiguous intent (see
+    ChatResponse.awaiting_choice), continuing that SAME turn rather than
+    starting a new one. `choice` is restricted to exactly two literal
+    values by ChatResumeRequest itself (never "both", never free text) — an
+    invalid value never reaches this body at all, it's rejected with a 422
+    by FastAPI/Pydantic first.
+    """
+    try:
+        return await run_resume_chat_turn(request.session_id, request.choice)
+    except NoPendingAmbiguousChoice as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No pending ambiguous-intent choice for session_id={str(exc)!r}",
+        ) from exc
 
 
 @app.get("/sessions", response_model=list[SessionOut])

@@ -1,11 +1,44 @@
 import asyncio
 import uuid
 
+from langgraph.types import Command
+
 from app.config import get_settings
-from app.graph.pipeline import run
+from app.graph.pipeline import get_graph, run
 from app.graph.state import AttachmentInput
 from app.memory import chat_log
-from app.schemas import ChatRequest, ChatResponse, consulted_sources
+from app.schemas import AmbiguousChoicePrompt, ChatRequest, ChatResponse, consulted_sources
+
+
+class NoPendingAmbiguousChoice(Exception):
+    """Raised by run_resume_chat_turn when session_id names a thread that is
+    not currently paused on DPR §20.6/v11's ambiguous-intent ask (see
+    app/graph/nodes.py::ask_web_or_doc_node) — an unknown session_id, an
+    already-completed turn, or a turn that was never paused at all. Mapped
+    to HTTP 404 by app/main.py's POST /chat/resume.
+
+    This check exists because LangGraph's own Command(resume=...) semantics
+    are NOT an error on their own for either case (live-verified, not
+    assumed): resuming an unknown thread_id silently starts a brand-new
+    paused run instead of resuming anything, and resuming an
+    already-completed thread silently replays its last cached final result.
+    Neither is what a request naming the wrong or stale session_id should
+    get back.
+    """
+
+
+def _ambiguous_choice_prompt(result: dict) -> AmbiguousChoicePrompt | None:
+    """None on a normal completed graph result. Set when the graph paused
+    mid-turn on interrupt() (DPR §20.6/v11's ask_web_or_doc_node) — LangGraph
+    surfaces this as a '__interrupt__' key in the dict graph.ainvoke()
+    returns, alongside whatever state earlier nodes already produced this
+    turn (live-verified directly against this project's installed
+    langgraph, not assumed — see tests/test_ask_web_or_doc_node.py).
+    """
+    interrupts = result.get("__interrupt__")
+    if not interrupts:
+        return None
+    return AmbiguousChoicePrompt(**interrupts[0].value)
 
 
 def begin_turn(request: ChatRequest) -> tuple[str, str, bool]:
@@ -58,6 +91,15 @@ async def run_attachment_chat_turn(message: str, session_id: str | None, attachm
     difference being the `attachment` passed through to run() and
     `ingested_via` read back out of the result, so the two entrypoints never
     duplicate the actual graph-invocation logic.
+
+    Phase 9 Workstream D (DPR §20.6/v11): once app/graph/pipeline.py's
+    central routing wires ask_web_or_doc_node onto the ambiguous-intent
+    branch, `run()` can come back PAUSED instead of finished — this turn hit
+    the "ask, don't guess" rule and is waiting on the user's binary choice.
+    That is not a failure (abort_turn must NOT run — a brand-new session
+    must survive so POST /chat/resume has something to resume), and it is
+    not a normal answer either, so the response carries `awaiting_choice`
+    with empty answer/citations/sources_consulted placeholders instead.
     """
     request = ChatRequest(message=message, session_id=session_id)
     session_id, turn_id, is_new_session = begin_turn(request)
@@ -66,6 +108,61 @@ async def run_attachment_chat_turn(message: str, session_id: str | None, attachm
     except Exception:
         abort_turn(session_id, is_new_session)
         raise
+
+    awaiting_choice = _ambiguous_choice_prompt(result)
+    if awaiting_choice is not None:
+        return ChatResponse(
+            answer="",
+            citations=[],
+            sources_consulted=[],
+            session_id=session_id,
+            awaiting_choice=awaiting_choice,
+        )
+    return ChatResponse(
+        answer=result["answer"],
+        citations=result["citations"],
+        sources_consulted=consulted_sources(result["ranked_results"]),
+        session_id=session_id,
+        ingested_via=result.get("ingested_via"),
+    )
+
+
+async def run_resume_chat_turn(session_id: str, choice: str) -> ChatResponse:
+    """POST /chat/resume's entry point (Phase 9 Workstream D, DPR §20.6/v11).
+    Resumes the SAME paused graph run keyed by session_id — the graph
+    checkpointer's thread_id is the session_id (see
+    app/graph/pipeline.py::run) — via Command(resume=choice), continuing
+    exactly where ask_web_or_doc_node's interrupt() left off. Deliberately
+    NOT a fresh graph.ainvoke() with a new input and NOT a new turn_id: DPR
+    §20.6/v11's own word is "resuming" — this is the SAME turn continuing,
+    not a new question the user has to re-ask (which would mean
+    re-uploading their file).
+
+    Raises NoPendingAmbiguousChoice (mapped to HTTP 404 by app/main.py) if
+    this session_id is not actually paused on a pending interrupt right now
+    — see that exception's docstring for why this check can't be skipped.
+    """
+    graph = await get_graph()
+    config = {"configurable": {"thread_id": session_id}}
+
+    state = await graph.aget_state(config)
+    if not any(task.interrupts for task in state.tasks):
+        raise NoPendingAmbiguousChoice(session_id)
+
+    result = await graph.ainvoke(Command(resume=choice), config=config)
+
+    awaiting_choice = _ambiguous_choice_prompt(result)
+    if awaiting_choice is not None:
+        # Shouldn't happen for this node (one interrupt() call per run), but
+        # stay honest rather than assume, and surface it exactly like the
+        # original pause rather than crash on a missing "answer" key.
+        return ChatResponse(
+            answer="",
+            citations=[],
+            sources_consulted=[],
+            session_id=session_id,
+            awaiting_choice=awaiting_choice,
+        )
     return ChatResponse(
         answer=result["answer"],
         citations=result["citations"],

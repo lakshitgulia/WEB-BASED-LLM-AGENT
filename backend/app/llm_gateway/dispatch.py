@@ -141,6 +141,33 @@ def generate_structured(prompt: str, schema, router=None):
     return result
 
 
+@traceable(name="gateway_generate_structured_router_only", run_type="chain")
+def generate_structured_router_only(prompt: str, schema, router=None):
+    """Structured-output entry point for callers that must NEVER attempt a
+    Gemini call, under any circumstance — not even a first try. Unlike
+    generate_structured() above, there is no tier check and no Gemini leg
+    at all here: every call goes straight to the Router (Groq ->
+    OpenRouter -> Hugging Face, via the existing _call_router_structured
+    helper — identical schema-in-system-prompt technique Phase 8 already
+    proved live for all three providers).
+
+    First caller: Phase 9's intent classifier (DPR §20.6 — "Groq ->
+    OpenRouter -> HF (Gemini deliberately skipped to conserve daily
+    quota)"). The classifier runs on every prompt-present attachment turn,
+    which is real added call volume against a Gemini daily quota that's
+    already tight (§6) — DPR treats skipping Gemini here as a deliberate
+    quota-conservation choice for a lower-stakes classification call, not
+    an accident or an oversight.
+
+    Purely additive: generate() and generate_structured() above are
+    completely unchanged by this function's existence, and this reuses
+    _call_router_structured rather than duplicating its logic.
+    """
+    result, served_by = _call_router_structured(prompt, schema, router or build_router())
+    logger.info("Router-only structured call (Gemini skipped by design) served by %s.", served_by)
+    return result
+
+
 @gemini_retry
 def _call_gemini(prompt: str) -> str:
     """One Gemini attempt through the existing, unmodified key pool — same

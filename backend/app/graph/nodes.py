@@ -1,13 +1,23 @@
 import re
 
+from langgraph.types import interrupt
+
 from app.graph.state import GraphState
 from app.llm_gateway import dispatch
-from app.schemas import AnswerWithCitations, Citation, StandaloneQuery, consulted_sources
+from app.schemas import (
+    AMBIGUOUS_INTENT_QUESTION,
+    AnswerWithCitations,
+    Citation,
+    IntentClassification,
+    StandaloneQuery,
+    consulted_sources,
+)
 from app.services import (
     colpali_service,
     contextualization_service,
     docling_service,
     embedding_service,
+    intent_classifier_service,
     keyword_extraction,
     llm_client,
     llm_service,
@@ -71,6 +81,179 @@ def docling_extract_node(state: GraphState) -> dict:
         "ingested_via": "colpali_vision",
         "extraction_notice": None,
     }
+
+
+def intent_classify_node(state: GraphState) -> dict:
+    """DPR §20.6. Only ever invoked on prompt-present attachment turns —
+    the caller (wired centrally into app/graph/pipeline.py's routing, not
+    by this workstream — see this module's brief) is responsible for
+    skipping this node entirely on prompt-absent turns; §20.2's
+    handle_attachment pseudocode short-circuits before the classifier
+    would ever run when `not query or not query.strip()`.
+
+    Reads state["prompt"], NOT state.get("standalone_query"), even though
+    the latter reads as "more contextualized." This is a deliberate
+    judgment call, made without visibility into the eventual central
+    wiring: DPR §20.1's flowchart puts intent_classify directly on the
+    HASQ -> IC edge, straight after extraction, with no query-
+    contextualization step shown on that edge at all — contextualization
+    is its own, separately-routed node (query_contextualization_node,
+    untouched by this workstream) that this workstream cannot assume runs
+    before intent_classify on an attachment turn, or in what order, once
+    the three concurrent Phase 9 workstreams are integrated. Depending on
+    state["standalone_query"] here would risk a KeyError if the final
+    wiring invokes this node first. state["prompt"] is always present the
+    moment an attachment turn starts (set by the endpoint before
+    graph.ainvoke — see app/graph/state.py), which makes it the safe,
+    defensible choice for this workstream in isolation.
+
+    Calls dispatch.generate_structured_router_only() (this workstream's
+    new, additive dispatch.py function) rather than generate_structured():
+    DPR §20.6 requires the intent classifier to skip Gemini unconditionally
+    to conserve its daily quota, not just fall through to it on failure.
+    """
+    prompt = state["prompt"]
+    extracted_content = state["extracted_content"]
+    rendered_prompt = intent_classifier_service.build_prompt(prompt, extracted_content)
+    result = dispatch.generate_structured_router_only(rendered_prompt, IntentClassification)
+    return {"intent": result.intent}
+
+
+# DPR §20.6/v11 — the resumed choice's literal values (ChatResumeRequest.choice,
+# app/schemas.py) map onto exactly the same `intent` values a confident
+# classification would have produced, so nothing downstream needs to know or
+# care whether `intent` came from intent_classify_node or from this ask/resume
+# round trip.
+_AMBIGUOUS_CHOICE_TO_INTENT = {
+    "web_search": "web_only",
+    "document_only": "doc_only",
+}
+
+
+def ask_web_or_doc_node(state: GraphState) -> dict:
+    """DPR §20.6/v11 (Phase 9 Workstream D) — reached only when
+    intent_classify_node (Workstream C) returned intent="ambiguous". The
+    IC --"ambiguous"--> this node edge is central app/graph/pipeline.py
+    routing, wired later by the parent session once this workstream and its
+    two siblings are all ready (same precedent already set by
+    intent_classify_node's own docstring) — this workstream builds the node
+    and the pause/resume mechanism only, and does not touch pipeline.py.
+
+    Mechanism, verified live against this project's installed
+    langgraph==1.2.11 (backend/venv/.../langgraph/types.py's interrupt()
+    source, plus a real StateGraph + InMemorySaver round trip — not assumed
+    from memory; see tests/test_ask_web_or_doc_node.py):
+
+    - The first time this node runs for a given task, interrupt(value)
+      raises GraphInterrupt, which halts graph.ainvoke()/astream() for the
+      whole run. The caller gets back a plain dict containing a
+      '__interrupt__' key (a tuple/list of Interrupt objects, each with a
+      `.value`) merged with whatever state earlier nodes already produced
+      this turn — e.g. {'extracted_content': ..., 'intent': 'ambiguous',
+      '__interrupt__': [Interrupt(value={'question': ..., 'options': [...]},
+      id=...)]}. This requires a checkpointer (already true here — every
+      turn already threads thread_id=session_id through a real saver, see
+      app/memory/checkpointer.py) — interrupt() literally cannot work
+      without one.
+    - To continue, the caller calls graph.ainvoke(Command(resume=<value>),
+      config) again on the SAME thread_id. LangGraph then *re-executes this
+      node's function body from the top*; interrupt() returns <value>
+      instead of raising this time, and the rest of the function runs
+      normally, merging its return dict into the checkpointed state exactly
+      like any other node. This is why the node is a single straight-line
+      function with no side effects before the interrupt() call — anything
+      above it would silently re-run on every resume too.
+
+    Live-verified gotchas that shaped app/core/concurrency.py's resume
+    entry point (run_resume_chat_turn) rather than being handled here:
+    resuming a thread_id with no pending interrupt is NOT an error on its
+    own — an unknown thread_id silently starts a brand-new paused run, and
+    an already-completed thread silently replays its last cached result.
+    Neither is desirable for a stale/wrong session_id, so
+    run_resume_chat_turn checks graph.aget_state(config) for a genuinely
+    pending interrupt before ever calling Command(resume=...).
+
+    Translates the resumed choice into exactly the state shape a confident
+    classification would have produced. An invalid choice raises rather
+    than silently defaulting — defense in depth only: POST /chat/resume's
+    ChatResumeRequest.choice (app/schemas.py) is already a Literal of just
+    these two values, so FastAPI/Pydantic rejects anything else (including
+    "both") with a 422 before a resume ever reaches this node.
+    """
+    choice = interrupt({"question": AMBIGUOUS_INTENT_QUESTION, "options": list(_AMBIGUOUS_CHOICE_TO_INTENT)})
+    if choice not in _AMBIGUOUS_CHOICE_TO_INTENT:
+        raise ValueError(f"invalid ambiguous-intent choice: {choice!r}")
+    return {"intent": _AMBIGUOUS_CHOICE_TO_INTENT[choice]}
+
+
+_NO_PROMPT_QUERY_KEYWORD_COUNT = 5
+
+
+def no_prompt_attachment_node(state: GraphState) -> dict:
+    """DPR §20.2/§20.6 (§20.6's flow 2, "prompt absent") — the no-prompt
+    attachment flow's entry point. Only ever invoked when an attachment
+    turn has no accompanying query (the caller — wired centrally into
+    app/graph/pipeline.py's routing, not by this workstream, alongside two
+    sibling workstreams; see docling_extract_node/intent_classify_node's
+    docstrings for the same precedent) is responsible for routing here
+    instead of intent_classify_node in that case. There is nothing for
+    this node to classify: §20.2's pseudocode fixes the outcome
+    (`web_only_no_doc`) by the rule itself the moment `not query or not
+    query.strip()`, so intent_classify is skipped entirely rather than
+    called and ignored.
+
+    Runs keyword_extraction.extract() (the same YAKE pipeline every other
+    node already uses — see keyword_extraction_node) against
+    state["extracted_content"] ALONE — never the query, since there isn't
+    one — then synthesizes a standalone_query string so the existing,
+    UNMODIFIED web_search_node -> rank_filter_node -> chunk_embed_retrieve_node
+    -> generate_node chain can run downstream exactly as it does for a
+    normal text turn. That chain never reads state["extracted_content"]
+    (chunk_embed_retrieve_node only ever chunks state["filtered_results"],
+    i.e. web results), which is what structurally guarantees the document
+    is fully analyzed for keywords but never chunked/embedded/cited here —
+    see test_no_prompt_attachment_node.py for the end-to-end proof.
+
+    `standalone_query` synthesis: extract() already returns YAKE's
+    keywords/keyphrases best-first (ascending score, deduped). The full
+    ranked list is kept in `keywords` for downstream BM25 ranking
+    (rank_filter_node scores search results against every keyword, so more
+    terms there is strictly more signal). But `standalone_query` is the
+    literal string handed to Tavily as a search query, where a long
+    keyword dump reads as noise rather than a query — so it's built from
+    only the top `_NO_PROMPT_QUERY_KEYWORD_COUNT` (5) keywords/keyphrases,
+    space-joined into a short keyword-style phrase (e.g. "revenue growth
+    fiscal year 2024 quarterly earnings"). This is a plain search-engine
+    style query, not a grammatical sentence — Tavily (like any search
+    engine) doesn't need one, and YAKE's top candidates are already the
+    document's most salient terms.
+
+    Empty-extraction edge case (DPR §18's flagged, explicitly unmitigated
+    gap: a near-blank/garbled extraction yielding too few or no usable
+    keywords): if extract() returns [], this returns standalone_query="" —
+    deliberately, not a placeholder/fallback string. DPR §18 says a
+    minimum-keyword-count guard "likely" belongs here but is undecided,
+    and §20.2's own pseudocode locates the actual failure handling
+    (`RouteDecision(mode="failed", ...)`) AFTER web_search() is called, at
+    the central routing layer — not inside keyword extraction. Inventing a
+    guard/placeholder here would mean silently deciding behavior (retry?
+    a fabricated non-empty query? skip search entirely?) that belongs to
+    that central wiring and to Workstream F's unified failure handling,
+    and would risk exactly the kind of silent substitution DPR §20.6's
+    "never guess, always surface" rule forbids. Left unguarded, this
+    honestly propagates: the unmodified web_search_node calls
+    search_service.search("") next, which — live-verified this session —
+    raises SearchServiceError("Error 400: Query is missing.") immediately,
+    a loud, surfaced failure rather than a swallowed one. See
+    test_no_prompt_attachment_node.py for both the direct assertion and
+    the live-verified proof of that downstream behavior.
+    """
+    keywords = keyword_extraction.extract(state["extracted_content"])
+    if not keywords:
+        return {"keywords": [], "standalone_query": ""}
+
+    standalone_query = " ".join(keywords[:_NO_PROMPT_QUERY_KEYWORD_COUNT])
+    return {"keywords": keywords, "standalone_query": standalone_query}
 
 
 def query_contextualization_node(state: GraphState) -> dict:

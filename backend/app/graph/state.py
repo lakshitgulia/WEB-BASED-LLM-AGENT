@@ -53,3 +53,11 @@ class GraphState(TypedDict, total=False):
     retrieved_chunks: list[RetrievedChunk]
     answer: str
     citations: list[Citation]
+    # Phase 9 Workstream C: set by intent_classify_node (app/graph/nodes.py),
+    # DPR §20.6. Only ever populated on prompt-present attachment turns —
+    # absent/None on prompt-absent attachment turns (the classifier is
+    # bypassed entirely there, §20.2) and on ordinary non-attachment turns.
+    # Not yet consumed by pipeline.py's routing — that wiring lands
+    # centrally afterward, alongside two sibling workstreams (see
+    # intent_classify_node's docstring).
+    intent: Literal["doc_only", "web_only", "both", "ambiguous"]
