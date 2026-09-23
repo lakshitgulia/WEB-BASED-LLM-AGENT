@@ -116,11 +116,13 @@ def test_doc_only_intent_never_touches_web_search_and_cites_the_document(mocker)
     assert result["ingested_via"] == "docling"
 
 
-def test_document_citation_snippet_survives_into_the_persisted_chat_log(mocker):
-    """Gap 1 closure: what persist_turn_node actually hands chat_log.
-    append_message must be the SAME snippet citation_assembly_node
-    resolved -- not silently dropped, not re-derived differently -- so a
-    reloaded past session shows the identical excerpt a live turn did.
+def test_document_citation_snippet_and_web_search_status_survive_into_the_persisted_chat_log(mocker):
+    """Gap 1 + Gap 2 closure: what persist_turn_node actually hands
+    chat_log.append_message must be the SAME snippet citation_assembly_node
+    resolved (not silently dropped, not re-derived differently) AND the
+    real web_search_status this turn produced -- both previously only
+    lived in-memory for the duration of one turn, so a reloaded past
+    session showed neither.
     """
     _mock_docling(mocker)
     _mock_intent(mocker, "doc_only")
@@ -149,6 +151,7 @@ def test_document_citation_snippet_survives_into_the_persisted_chat_log(mocker):
     assert persisted_citations[0]["url"] == "attachment://report.pdf"
     assert persisted_citations[0]["snippet"] == result["citations"][0].snippet
     assert DOCUMENT_TEXT in persisted_citations[0]["snippet"]
+    assert assistant_call.kwargs["web_search_status"] == result["web_search_status"] == "skipped_doc_only"
 
 
 # --- web_only: keywords from query+content combined, existing web-only chunking ------------
@@ -494,3 +497,26 @@ def test_non_attachment_turn_still_never_touches_any_phase_9_node(mocker):
     assert "intent" not in result
     assert "web_search_status" not in result  # unchanged, pre-Phase-9 shape
     assert result["answer"]
+
+
+def test_non_attachment_turn_persists_a_null_web_search_status_not_a_guessed_one(mocker):
+    """Gap 2 closure regression: persist_turn_node's state.get(...) must
+    correctly persist None for the pre-Phase-9 path (which never sets this
+    key at all -- see the test above), not error out or invent a value.
+    """
+    append_spy = mocker.patch("app.memory.chat_log.append_message")
+    mocker.patch("app.services.search_service.search", return_value=WEB_RESULTS)
+    mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
+    mocker.patch("app.services.llm_service._build_llm", return_value=FakeStructuredLLM())
+
+    thread_id = f"test-thread-{uuid.uuid4().hex}"
+    graph = build_graph(InMemorySaver())
+    asyncio.run(
+        graph.ainvoke(
+            {"prompt": "What is the notice period?", "gemini_only": True, "session_id": thread_id, "turn_id": "turn-1"},
+            config={"configurable": {"thread_id": thread_id}},
+        )
+    )
+
+    assistant_call = next(c for c in append_spy.call_args_list if c.kwargs.get("role") == "assistant")
+    assert assistant_call.kwargs["web_search_status"] is None

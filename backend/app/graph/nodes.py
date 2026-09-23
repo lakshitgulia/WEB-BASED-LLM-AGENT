@@ -631,6 +631,12 @@ def persist_turn_node(state: GraphState) -> dict:
         content=state["answer"],
         citations=citations_payload,
         sources_consulted=sources_consulted_payload,
+        # Phase 9 gap closure (DPR's own already-flagged gap): absent
+        # entirely on a non-attachment turn (DPR §20.6's status is scoped
+        # to the two attachment flows only -- see web_search_node's own
+        # docstring), so .get() correctly persists None there, matching
+        # its in-memory absence rather than inventing a value.
+        web_search_status=state.get("web_search_status"),
     )
 
     return {
