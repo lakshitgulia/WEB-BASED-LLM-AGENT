@@ -104,6 +104,11 @@ def test_doc_only_intent_never_touches_web_search_and_cites_the_document(mocker)
     assert result["retrieved_chunks"], "expected the document itself to be chunked/retrieved"
     assert result["retrieved_chunks"][0].url == "attachment://report.pdf"
     assert result["answer"]
+    # True positive (Phase 9 bugfix): a genuine doc_only answer DID actually
+    # use the document, via attachment_chunk_embed_retrieve_node -- so
+    # ingested_via must still correctly show it, not just stop showing it
+    # for the false-positive cases below.
+    assert result["ingested_via"] == "docling"
 
 
 # --- web_only: keywords from query+content combined, existing web-only chunking ------------
@@ -132,6 +137,16 @@ def test_web_only_intent_combines_query_and_document_for_keywords_then_uses_only
     assert result["web_search_status"] == "ran"
     assert result["retrieved_chunks"][0].url == "https://example.com/termination-clauses"
     assert result["answer"]
+    # Regression (pre-existing bug, found live during Workstream H
+    # verification, fixed alongside it): this answer never reaches
+    # attachment_chunk_embed_retrieve_node, so it must never claim
+    # ingested_via="docling" -- the document was extracted (docling ran)
+    # but never actually used to produce this answer. Previously
+    # ingested_via was set unconditionally by docling_extract_node and
+    # blindly forwarded to ChatResponse regardless, which made the
+    # frontend's "From your document" badge show up on a pure web_only
+    # answer.
+    assert "ingested_via" not in result
 
 
 # --- both: document AND web results chunked/embedded together -----------------------------
@@ -194,6 +209,10 @@ def test_both_intent_chunks_document_and_web_results_together(mocker):
     chunk_urls = {chunk.url for chunk in result["chunks"]}
     assert "attachment://report.pdf" in chunk_urls
     assert "https://example.com/termination-clauses" in chunk_urls
+    # True positive (Phase 9 bugfix): "both" DOES reach
+    # attachment_chunk_embed_retrieve_node, so ingested_via must still
+    # correctly show it.
+    assert result["ingested_via"] == "docling"
 
 
 # --- ambiguous: real pause, real resume, through the FULL production graph -----------------
@@ -236,6 +255,7 @@ def test_ambiguous_intent_pauses_then_resuming_document_only_routes_through_the_
     assert resumed["intent"] == "doc_only"
     assert resumed["retrieved_chunks"][0].url == "attachment://report.pdf"
     assert resumed["answer"]
+    assert resumed["ingested_via"] == "docling"  # true positive: this path does use the document
 
 
 # --- no-prompt flow: routes past query_contextualization AND intent_classify entirely ------
@@ -253,6 +273,11 @@ def test_no_prompt_attachment_turn_skips_contextualization_and_intent_classify_e
     assert "intent" not in result
     assert result["web_search_status"] == "ran"
     assert result["answer"]
+    # Regression (same pre-existing bug as the web_only case): the document
+    # is analyzed for keywords only here, never chunked/cited (see this
+    # node's docstring) -- attachment_chunk_embed_retrieve_node never runs,
+    # so ingested_via must not claim "docling" on this answer either.
+    assert "ingested_via" not in result
 
 
 # --- unified web-search-failure handling: identical in both flows --------------------------
@@ -360,6 +385,13 @@ def test_declining_the_document_offer_never_touches_the_document_content(mocker)
 
     assert "intent" not in declined  # never routed toward a doc_only-style answer
     assert declined["retrieved_chunks"] == []
+    # The specific bug this checkpoint fixes: declining never reaches
+    # attachment_chunk_embed_retrieve_node, so ChatResponse.ingested_via
+    # (which reads this same key straight off the graph result -- see
+    # app/core/concurrency.py) must not claim "docling" on an answer that
+    # never touched the document. This is what stopped the frontend's
+    # "From your document" badge from showing on the declined message.
+    assert "ingested_via" not in declined
 
 
 def test_accepting_the_document_offer_routes_through_the_same_doc_only_answer_path(mocker):
@@ -388,6 +420,10 @@ def test_accepting_the_document_offer_routes_through_the_same_doc_only_answer_pa
     assert accepted["web_search_status"] == "failed"
     assert accepted["retrieved_chunks"][0].url == "attachment://report.pdf"
     assert accepted["answer"]
+    # True positive: accepting DOES reach attachment_chunk_embed_retrieve_node,
+    # so ingested_via must still correctly show it -- this checkpoint's fix
+    # must not turn a genuine document answer into a false negative either.
+    assert accepted["ingested_via"] == "docling"
 
 
 def test_invalid_document_offer_choice_raises_instead_of_silently_defaulting(mocker):
