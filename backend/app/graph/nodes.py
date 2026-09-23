@@ -29,6 +29,12 @@ from app.services import (
 
 _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
+# The synthetic scheme attachment_chunk_embed_retrieve_node gives a
+# document-sourced chunk (DPR §20.1) -- not a real, navigable URL. Shared
+# with citation_assembly_node so a document-sourced Citation can carry its
+# real chunk text as `snippet` instead of the frontend trying to link to it.
+ATTACHMENT_URL_SCHEME = "attachment://"
+
 # DPR §20.4/§18: the two ColPali-unavailable degradation notices must stay
 # genuinely distinct — never a generic error — so the user can tell a
 # structural (non-Mac) limitation from a fixable (service not started) one.
@@ -164,13 +170,11 @@ def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
     top-k retrieval slots by actual relevance — not a hardcoded split
     between "some document chunks" and "some web chunks".
 
-    Known, deliberately unresolved rough edge (not silently glossed over):
-    a document-sourced citation's `url` is the synthetic
-    "attachment://<filename>" scheme, which is not a real, clickable link.
-    The existing citation_assembly_node/frontend have no special handling
-    for this yet — DPR does not specify a citation format for document
-    sources, and building that UI treatment is out of this pass's scope
-    (central backend routing), not something to invent unreviewed here.
+    A document-sourced citation's `url` is the synthetic
+    ATTACHMENT_URL_SCHEME + "<filename>" scheme, not a real, clickable
+    link — citation_assembly_node gives it `snippet` (the real retrieved
+    chunk text) instead, which the frontend shows in place of a dead link
+    (see Sources.jsx::SourceCard and Citation.snippet's docstring).
 
     Only ever reads state["filtered_results"] when intent == "both" — for
     "doc_only", web_search_node/rank_filter_node never ran, so
@@ -190,7 +194,7 @@ def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
     attachment = state["attachment"]
     document_source = search_service.SearchResult(
         title=attachment["filename"] or "Uploaded document",
-        url=f"attachment://{attachment['filename'] or 'document'}",
+        url=f"{ATTACHMENT_URL_SCHEME}{attachment['filename'] or 'document'}",
         content=state["extracted_content"],
     )
     sources = [document_source]
@@ -546,6 +550,12 @@ def citation_assembly_node(state: GraphState) -> dict:
     reference list that shows the same article three times under different
     numbers reads as a bug to a user, not a feature, so externally we dedupe
     to one entry per source and remap the answer's [n] markers to match.
+
+    Phase 9 gap closure: a document-sourced chunk's `url` uses the
+    synthetic ATTACHMENT_URL_SCHEME, not a real link — those citations get
+    `snippet=chunk.text` (the actual retrieved excerpt) so the frontend has
+    something genuinely useful to show instead of a dead link. Every real
+    web citation gets `snippet=None`; it already has a working url.
     """
     retrieved = state["retrieved_chunks"]
     resolved = []
@@ -553,7 +563,8 @@ def citation_assembly_node(state: GraphState) -> dict:
         position = citation.index - 1
         if 0 <= position < len(retrieved):
             chunk = retrieved[position]
-            resolved.append(Citation(index=citation.index, url=chunk.url, title=chunk.title))
+            snippet = chunk.text if chunk.url.startswith(ATTACHMENT_URL_SCHEME) else None
+            resolved.append(Citation(index=citation.index, url=chunk.url, title=chunk.title, snippet=snippet))
         else:
             # Model cited an out-of-range index — keep it rather than guessing.
             resolved.append(citation)
@@ -572,7 +583,7 @@ def _dedupe_citations_and_remap_markers(answer: str, citations: list[Citation]) 
         if new_index is None:
             new_index = len(deduped) + 1
             url_to_new_index[citation.url] = new_index
-            deduped.append(Citation(index=new_index, url=citation.url, title=citation.title))
+            deduped.append(Citation(index=new_index, url=citation.url, title=citation.title, snippet=citation.snippet))
         old_index_to_new[citation.index] = new_index
 
     def _remap(match: re.Match) -> str:
@@ -600,11 +611,16 @@ def persist_turn_node(state: GraphState) -> dict:
 
     session_id = state["session_id"]
 
-    citations_payload = []
-    for citation in state["citations"]:
-        matching_chunk = next((chunk for chunk in state["retrieved_chunks"] if chunk.url == citation.url), None)
-        snippet = matching_chunk.text[:200] if matching_chunk else None
-        citations_payload.append({"url": citation.url, "title": citation.title, "snippet": snippet})
+    # Phase 9 gap closure: reuses citation.snippet as citation_assembly_node
+    # already set it (the real retrieved-chunk text for a document-sourced
+    # citation, None for a real web citation with its own working url) --
+    # not re-derived here. A prior version of this function independently
+    # re-matched every citation against retrieved_chunks and truncated to
+    # 200 chars, for every citation regardless of source; that duplicated
+    # citation_assembly_node's own resolution with a different, untested
+    # policy, and nothing ever read the result (no frontend code consumed
+    # a persisted citation's snippet until this gap closure).
+    citations_payload = [{"url": c.url, "title": c.title, "snippet": c.snippet} for c in state["citations"]]
 
     sources_consulted_payload = [s.model_dump() for s in consulted_sources(state["ranked_results"])]
 

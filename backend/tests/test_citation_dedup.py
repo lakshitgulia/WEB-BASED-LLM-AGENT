@@ -70,3 +70,17 @@ def test_dedupe_handles_no_citations():
     remapped_answer, deduped = _dedupe_citations_and_remap_markers("No citations here.", [])
     assert deduped == []
     assert remapped_answer == "No citations here."
+
+
+def test_dedupe_preserves_snippet_on_the_surviving_entry():
+    """Phase 9 gap closure: citation_assembly_node sets `snippet` before
+    calling this function -- deduping by url must not drop it.
+    """
+    citations = [
+        Citation(index=1, url="attachment://report.pdf", title="report.pdf", snippet="The real chunk text."),
+    ]
+    answer = "Notice is 30 days [1]."
+
+    _remapped_answer, deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert deduped[0].snippet == "The real chunk text."

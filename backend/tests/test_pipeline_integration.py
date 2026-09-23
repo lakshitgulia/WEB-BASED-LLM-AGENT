@@ -104,11 +104,51 @@ def test_doc_only_intent_never_touches_web_search_and_cites_the_document(mocker)
     assert result["retrieved_chunks"], "expected the document itself to be chunked/retrieved"
     assert result["retrieved_chunks"][0].url == "attachment://report.pdf"
     assert result["answer"]
+    # Gap 1 closure, end-to-end through the real graph (not just the node-
+    # level unit tests in test_citation_assembly_node.py): a genuine
+    # doc_only citation carries the real retrieved chunk text as `snippet`.
+    assert result["citations"][0].url == "attachment://report.pdf"
+    assert DOCUMENT_TEXT in result["citations"][0].snippet
     # True positive (Phase 9 bugfix): a genuine doc_only answer DID actually
     # use the document, via attachment_chunk_embed_retrieve_node -- so
     # ingested_via must still correctly show it, not just stop showing it
     # for the false-positive cases below.
     assert result["ingested_via"] == "docling"
+
+
+def test_document_citation_snippet_survives_into_the_persisted_chat_log(mocker):
+    """Gap 1 closure: what persist_turn_node actually hands chat_log.
+    append_message must be the SAME snippet citation_assembly_node
+    resolved -- not silently dropped, not re-derived differently -- so a
+    reloaded past session shows the identical excerpt a live turn did.
+    """
+    _mock_docling(mocker)
+    _mock_intent(mocker, "doc_only")
+    mocker.patch("app.services.search_service.search")
+    mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
+    mocker.patch("app.services.llm_service._build_llm", return_value=FakeStructuredLLM())
+    append_spy = mocker.patch("app.memory.chat_log.append_message")
+
+    thread_id = f"test-thread-{uuid.uuid4().hex}"
+    graph = build_graph(InMemorySaver())
+    result = asyncio.run(
+        graph.ainvoke(
+            {
+                "prompt": "What is the notice period?",
+                "gemini_only": True,
+                "attachment": _attachment(),
+                "session_id": thread_id,
+                "turn_id": "turn-1",
+            },
+            config={"configurable": {"thread_id": thread_id}},
+        )
+    )
+
+    assistant_call = next(c for c in append_spy.call_args_list if c.kwargs.get("role") == "assistant")
+    persisted_citations = assistant_call.kwargs["citations"]
+    assert persisted_citations[0]["url"] == "attachment://report.pdf"
+    assert persisted_citations[0]["snippet"] == result["citations"][0].snippet
+    assert DOCUMENT_TEXT in persisted_citations[0]["snippet"]
 
 
 # --- web_only: keywords from query+content combined, existing web-only chunking ------------
