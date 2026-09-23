@@ -21,10 +21,21 @@ PROMPTS = {
         "{keywords}\n"
         "\n"
         "Rules:\n"
-        "1. Write a comprehensive, detailed answer — not a brief summary — "
-        "but only as long as the excerpts support. Grounding always beats "
-        "length: if the excerpts are thin, a shorter answer is the correct "
-        "answer. Never pad, and never restate a claim in different words.\n"
+        "1. Depth: judge how much detail THIS question and THESE excerpts "
+        "actually warrant -- do not default to a short answer, and do not "
+        "pad to hit a length target either.\n"
+        "   - {depth_target}\n"
+        "   - A narrow or simple question with thin excerpts should still "
+        "get a short, direct answer -- do not stretch it to reach a length "
+        "target. Grounding and real content always come before length.\n"
+        "   - If the question itself asks for brevity (e.g. 'give me the "
+        "short version', 'just a quick answer', 'shorten this'), give a "
+        "short, direct answer regardless of how much the excerpts would "
+        "otherwise support.\n"
+        "   - 'Detailed' means genuine substance actually stated in the "
+        "excerpts -- specifics, context, multiple relevant facts or angles "
+        "-- never filler, repetition, or restating a claim in different "
+        "words just to add length.\n"
         "2. Every sentence must be something a cited excerpt EXPLICITLY states. "
         "Use the excerpt's own facts, figures, names, dates and mechanisms. "
         "Do not add explanations, definitions, reasons or context from your "
@@ -74,6 +85,36 @@ def format_sources(chunks) -> str:
     return "\n\n".join(lines)
 
 
+# Mirrors app/graph/nodes.py::ATTACHMENT_URL_SCHEME. Not imported from there
+# to avoid a circular import (nodes.py imports this module) -- duplicating
+# one string constant is cheaper than restructuring imports for it.
+_ATTACHMENT_URL_SCHEME = "attachment://"
+
+_WEB_DEPTH_TARGET = (
+    "For a typical substantive question backed by real source material, the "
+    "normal expectation is roughly two solid paragraphs of genuine depth -- "
+    "not one or two thin sentences."
+)
+_DOCUMENT_DEPTH_TARGET = (
+    "This answer is grounded in a single uploaded document, not a synthesis "
+    "across multiple web sources -- the normal expectation here is shorter "
+    "and more direct: roughly half a paragraph to one paragraph, not the "
+    "fuller multi-paragraph bar used for web-search answers."
+)
+
+
+def _depth_target(chunks) -> str:
+    """doc_only answers (every retrieved chunk is document-sourced) get the
+    shorter bar; web_only, "both" (a genuine mix -- ANY web chunk present
+    makes this False), and plain non-attachment turns all get the fuller
+    web bar -- "both" naturally leans web per DPR §20.6, since it's
+    synthesizing across more material, without a separate branch for it.
+    """
+    if chunks and all(chunk.url.startswith(_ATTACHMENT_URL_SCHEME) for chunk in chunks):
+        return _DOCUMENT_DEPTH_TARGET
+    return _WEB_DEPTH_TARGET
+
+
 def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> str:
     """The rendered answer_generation prompt — the single source of this
     prompt's construction, shared by generate_answer (Gemini-only) and
@@ -84,6 +125,7 @@ def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> st
         question=question,
         keywords=", ".join(keywords) if keywords else "(none extracted)",
         sources=format_sources(chunks),
+        depth_target=_depth_target(chunks),
     )
 
 

@@ -1,6 +1,6 @@
 from app.schemas import AnswerWithCitations, Citation
 from app.services.embedding_service import RetrievedChunk
-from app.services.llm_service import format_sources, generate_answer
+from app.services.llm_service import build_prompt, format_sources, generate_answer
 
 
 class FakeStructuredLLM:
@@ -69,7 +69,9 @@ def test_generate_answer_puts_the_extracted_keywords_and_the_detail_requirement_
 
     prompt = llm.received_prompts[0]
     assert "intermittent fasting, health benefits" in prompt
-    assert "comprehensive, detailed answer" in prompt
+    # Web-sourced chunks (https://) get the fuller depth bar, not the
+    # doc_only one -- see the depth-target tests below.
+    assert "roughly two solid paragraphs" in prompt
     # Detail must not loosen grounding: the per-claim citation rule stays.
     assert "citation marker" in prompt
 
@@ -94,5 +96,65 @@ def test_the_prompt_forbids_filling_in_background_knowledge_and_unstated_connect
 
     assert "EXPLICITLY states" in prompt
     assert "Do not infer" in prompt
-    assert "Grounding always beats length" in prompt
+    assert "Grounding and real content always come before length" in prompt
     assert "at the end of EVERY sentence" in prompt
+
+
+# --- adaptive depth target: web vs. document-only vs. mixed ("both") -----------------------
+
+
+def test_web_sourced_chunks_get_the_fuller_two_paragraph_depth_target():
+    chunks = [RetrievedChunk(text="t", url="https://example.com/a", title="A")]
+
+    prompt = build_prompt("q", chunks)
+
+    assert "roughly two solid paragraphs" in prompt
+    assert "half a paragraph to one paragraph" not in prompt
+
+
+def test_document_only_chunks_get_the_shorter_half_to_one_paragraph_target():
+    chunks = [RetrievedChunk(text="t", url="attachment://report.pdf", title="report.pdf")]
+
+    prompt = build_prompt("q", chunks)
+
+    assert "half a paragraph to one paragraph" in prompt
+    assert "roughly two solid paragraphs" not in prompt
+
+
+def test_mixed_document_and_web_chunks_lean_toward_the_web_depth_target():
+    """The "both" intent: even one real web chunk alongside document chunks
+    is enough to get the fuller bar, per DPR §20.6 -- "both" synthesizes
+    across more material than doc_only, so it should read that way.
+    """
+    chunks = [
+        RetrievedChunk(text="doc", url="attachment://report.pdf", title="report.pdf"),
+        RetrievedChunk(text="web", url="https://example.com/a", title="A"),
+    ]
+
+    prompt = build_prompt("q", chunks)
+
+    assert "roughly two solid paragraphs" in prompt
+    assert "half a paragraph to one paragraph" not in prompt
+
+
+def test_no_chunks_at_all_defaults_to_the_web_depth_target_not_an_empty_check_crash():
+    prompt = build_prompt("q", [])
+
+    assert "roughly two solid paragraphs" in prompt
+
+
+def test_depth_rule_explicitly_defers_to_a_users_request_for_brevity():
+    """Not exercised through a live LLM call here (that's the live
+    verification round) -- this pins that the instruction text itself
+    tells the model to honor an explicit brevity request, unconditionally.
+    """
+    prompt = build_prompt("q", [RetrievedChunk(text="t", url="https://example.com/a", title="A")])
+
+    assert "give me the short version" in prompt
+    assert "regardless of how much the excerpts would otherwise support" in prompt
+
+
+def test_depth_rule_still_forbids_padding_a_thin_answer():
+    prompt = build_prompt("q", [RetrievedChunk(text="t", url="https://example.com/a", title="A")])
+
+    assert "do not stretch it to reach a length target" in prompt
