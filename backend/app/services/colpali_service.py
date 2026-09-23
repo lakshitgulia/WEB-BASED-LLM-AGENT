@@ -180,7 +180,7 @@ def describe_scanned_document(file_bytes: bytes, filename: str) -> str:
     host-side ColPali process, then describe them with the free OpenRouter
     vision model (DPR §20.5). Returns the vision model's text description,
     to be treated exactly like Docling-extracted text by every downstream
-    consumer (`ingested_via="colpali_vision"`).
+    consumer (`extraction_method="colpali_vision"`).
 
     Raises ColPaliUnavailable when this environment cannot serve the
     fallback right now (see the exception's `reason` values above) —

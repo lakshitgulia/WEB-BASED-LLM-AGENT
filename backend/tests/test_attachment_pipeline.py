@@ -119,7 +119,7 @@ def test_a_turn_with_an_attachment_routes_through_docling_extract_first_then_int
     docling_extract_spy.assert_called_once_with(b"%PDF-1.4 fake bytes", "report.pdf")
     colpali_spy.assert_not_called()  # good-quality docling text, no need for the vision fallback
     assert result["extracted_content"] == "Extracted PDF body text."
-    assert result["ingested_via"] == "docling"
+    assert result["extraction_method"] == "docling"
     assert result["extraction_notice"] is None
 
     classify_spy.assert_called_once()
@@ -129,3 +129,12 @@ def test_a_turn_with_an_attachment_routes_through_docling_extract_first_then_int
     assert result["intent"] == "web_only"
     assert result["answer"]
     assert result["citations"][0].url == "https://example.com/quantum-crypto"
+    # Regression (pre-existing bug, found live during Workstream H
+    # verification): a web_only answer never reaches
+    # attachment_chunk_embed_retrieve_node, so it must never claim
+    # ingested_via="docling" either — the document was extracted but never
+    # actually used to answer. ChatResponse.ingested_via reads this same
+    # key straight off the graph result (app/core/concurrency.py), so this
+    # is also what stops the frontend's "From your document" badge from
+    # showing on an answer that isn't from the document.
+    assert "ingested_via" not in result

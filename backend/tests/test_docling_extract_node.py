@@ -27,7 +27,7 @@ def test_good_quality_docling_extraction_is_used_directly_and_colpali_is_never_c
     state = {"attachment": _attachment(make_text_pdf(GOOD_TEXT_LINES, num_pages=1))}
     result = docling_extract_node(state)
 
-    assert result["ingested_via"] == "docling"
+    assert result["extraction_method"] == "docling"
     assert "quick brown fox" in result["extracted_content"]
     assert result["extraction_notice"] is None
     colpali_spy.assert_not_called()
@@ -42,7 +42,7 @@ def test_poor_quality_docling_extraction_falls_back_to_colpali_success(mocker):
     state = {"attachment": _attachment(make_blank_pdf(num_pages=1))}
     result = docling_extract_node(state)
 
-    assert result["ingested_via"] == "colpali_vision"
+    assert result["extraction_method"] == "colpali_vision"
     assert result["extracted_content"] == "A vision-model description of the scanned page."
     assert result["extraction_notice"] is None
     colpali_spy.assert_called_once()
@@ -59,7 +59,7 @@ def test_poor_quality_extraction_with_colpali_unavailable_non_mac_degrades_to_do
     state = {"attachment": _attachment(make_blank_pdf(num_pages=1))}
     result = docling_extract_node(state)
 
-    assert result["ingested_via"] == "docling"
+    assert result["extraction_method"] == "docling"
     assert result["extracted_content"] == ""  # blank PDF's own (poor) docling text, used anyway
     assert result["extraction_notice"] is not None
     assert "Mac-only feature" in result["extraction_notice"]
@@ -75,7 +75,7 @@ def test_poor_quality_extraction_with_colpali_unavailable_service_not_running_de
     state = {"attachment": _attachment(make_blank_pdf(num_pages=1))}
     result = docling_extract_node(state)
 
-    assert result["ingested_via"] == "docling"
+    assert result["extraction_method"] == "docling"
     assert result["extracted_content"] == ""
     assert result["extraction_notice"] is not None
     assert "start it" in result["extraction_notice"]

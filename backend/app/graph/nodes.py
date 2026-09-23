@@ -53,11 +53,15 @@ def docling_extract_node(state: GraphState) -> dict:
     poor) text rather than refusing — the system never refuses on this path,
     it only ever degrades with an honest, reason-specific notice.
 
-    NOT yet consumed downstream: `extracted_content`/`ingested_via` just sit
-    in state after this node runs. query_contextualization -> ... ->
-    generate proceed exactly as they do today, unaware any of this
-    happened — wiring extracted_content into intent classification and
-    doc/web routing is Workstream C/D/E/F's job, not this one's.
+    Sets `extraction_method` (HOW extraction happened), not `ingested_via`
+    (WHETHER that content ends up in the final answer) — the two used to be
+    the same field, set here unconditionally, and blindly forwarded to
+    ChatResponse regardless of whether the document was ever actually used.
+    That was a real bug (a web_only answer, or a declined search-failure
+    offer, showed a "from your document" badge despite never touching the
+    document). `ingested_via` is now set only by
+    attachment_chunk_embed_retrieve_node, the one node that actually folds
+    this content into an answer — see its docstring and GraphState's.
     """
     attachment = state["attachment"]
     docling_result = docling_service.extract(attachment["data"], attachment["filename"])
@@ -65,7 +69,7 @@ def docling_extract_node(state: GraphState) -> dict:
     if docling_result.quality_ok:
         return {
             "extracted_content": docling_result.text,
-            "ingested_via": "docling",
+            "extraction_method": "docling",
             "extraction_notice": None,
         }
 
@@ -74,13 +78,13 @@ def docling_extract_node(state: GraphState) -> dict:
     except colpali_service.ColPaliUnavailable as exc:
         return {
             "extracted_content": docling_result.text,
-            "ingested_via": "docling",
+            "extraction_method": "docling",
             "extraction_notice": _COLPALI_NOTICE_BY_REASON[exc.reason],
         }
 
     return {
         "extracted_content": vision_description,
-        "ingested_via": "colpali_vision",
+        "extraction_method": "colpali_vision",
         "extraction_notice": None,
     }
 
@@ -200,7 +204,16 @@ def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
         session_id=state["session_id"],
         turn_id=state["turn_id"],
     )
-    updates = {"chunks": result.chunks, "retrieved_chunks": result.retrieved_chunks}
+    updates = {
+        "chunks": result.chunks,
+        "retrieved_chunks": result.retrieved_chunks,
+        # Phase 9 bugfix: this is the one node that actually folds document
+        # content into the answer, which is why ingested_via is set HERE
+        # (copied from docling_extract_node's extraction_method) rather than
+        # unconditionally back at extraction time — see GraphState's
+        # docstring for the bug this fixes.
+        "ingested_via": state["extraction_method"],
+    }
     if "ranked_results" not in state:
         # rank_filter_node never ran on either the pure doc_only path or
         # the post-search-failure fallback path — persist_turn_node reads
