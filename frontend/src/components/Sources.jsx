@@ -1,4 +1,11 @@
+import { useState } from "react";
 import Icon from "./Icon.jsx";
+
+// Matches the scheme attachment_chunk_embed_retrieve_node gives a
+// document-sourced chunk (backend/app/graph/nodes.py::ATTACHMENT_URL_SCHEME)
+// -- not a real, navigable URL, so it needs its own card treatment instead
+// of being wrapped in an <a href> that goes nowhere.
+const ATTACHMENT_URL_SCHEME = "attachment://";
 
 function domainFromUrl(url) {
   try {
@@ -31,7 +38,11 @@ function domainFromUrl(url) {
  *    token overrides) is what Stitch's own guidelines describe as the
  *    actual card radius ("Cards, Panels & Code Containers... ~1.25rem").
  */
-function SourceCard({ id, href, badge, badgeTone, title, highlighted }) {
+function SourceCard({ id, href, badge, badgeTone, title, snippet, highlighted }) {
+  if (href.startsWith(ATTACHMENT_URL_SCHEME)) {
+    return <DocumentSourceCard id={id} badge={badge} badgeTone={badgeTone} title={title} snippet={snippet} highlighted={highlighted} />;
+  }
+
   return (
     <a
       id={id}
@@ -60,6 +71,56 @@ function SourceCard({ id, href, badge, badgeTone, title, highlighted }) {
   );
 }
 
+/**
+ * A document-sourced citation's url (ATTACHMENT_URL_SCHEME + filename)
+ * isn't a real link -- rendering it as a clickable <a> would go nowhere,
+ * which is exactly the dishonest "fake link" treatment this replaces.
+ * Instead: a non-navigating card, honestly labeled "From your document",
+ * that expands in place to show the ACTUAL retrieved excerpt (`snippet`)
+ * the answer was grounded in -- genuinely functional, not cosmetic.
+ */
+function DocumentSourceCard({ id, badge, badgeTone, title, snippet, highlighted }) {
+  const [expanded, setExpanded] = useState(false);
+  const canExpand = Boolean(snippet);
+
+  return (
+    <div
+      id={id}
+      className={`flex flex-col justify-between rounded-2xl border bg-surface-container-low p-2.5 ${
+        highlighted ? "border-primary ring-2 ring-primary/30" : "border-outline-variant/30"
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => canExpand && setExpanded((prev) => !prev)}
+        disabled={!canExpand}
+        className="flex w-full flex-col items-stretch text-left disabled:cursor-default"
+      >
+        <div className="flex items-center justify-between">
+          <span
+            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-label text-[11px] font-bold ${badgeTone}`}
+          >
+            {badge}
+          </span>
+          {canExpand && (
+            <Icon name={expanded ? "expand_less" : "expand_more"} size={16} className="text-outline" />
+          )}
+        </div>
+        <p className="mt-1.5 line-clamp-1 font-body text-sm font-medium text-on-surface">{title}</p>
+        <span className="mt-1 inline-flex items-center gap-1 truncate font-label text-[11px] text-on-surface-variant">
+          <Icon name="description" size={12} />
+          From your document
+        </span>
+      </button>
+      {expanded && canExpand && (
+        <blockquote className="mt-2 max-h-40 overflow-y-auto rounded-lg border border-outline-variant/20 bg-surface-container-lowest p-2 font-body text-xs italic text-on-surface-variant">
+          “{snippet}”
+        </blockquote>
+      )}
+    </div>
+  );
+}
+
 /** The sources actually cited inline in the answer (numbered [n] badges, indigo — matches the citation markers in the text). */
 export function CitedSources({ citations, idPrefix, highlightedIndex }) {
   if (!citations?.length) return null;
@@ -74,6 +135,7 @@ export function CitedSources({ citations, idPrefix, highlightedIndex }) {
           badge={citation.index}
           badgeTone="bg-primary-fixed text-primary"
           title={citation.title}
+          snippet={citation.snippet}
           highlighted={highlightedIndex === citation.index}
         />
       ))}

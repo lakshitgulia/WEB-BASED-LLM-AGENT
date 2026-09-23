@@ -10,7 +10,7 @@ import {
 } from "../api.js";
 
 function toDisplayCitations(citations) {
-  return citations.map((c, i) => ({ index: c.index ?? i + 1, url: c.url, title: c.title }));
+  return citations.map((c, i) => ({ index: c.index ?? i + 1, url: c.url, title: c.title, snippet: c.snippet ?? null }));
 }
 
 function toDisplaySources(sourcesConsulted) {
