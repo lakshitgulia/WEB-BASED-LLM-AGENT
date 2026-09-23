@@ -1,14 +1,16 @@
-"""Pipeline wiring for Phase 9 Workstream A's docling_extract node (DPR §3
-stage 1a, §20.1). Two things under test:
+"""Pipeline wiring for docling_extract_node (DPR §3 stage 1a, §20.1).
 
 1. Regression: a turn with NO attachment must never touch docling_extract
-   or Docling at all, and must behave exactly as it did before this
-   change — the "byte-for-byte identical" requirement from the brief.
-2. A turn WITH an attachment routes through docling_extract first, and its
-   output (extracted_content/ingested_via) lands in the final state, while
-   the rest of the graph (query_contextualization -> ... -> generate)
-   still runs unaware of it — extracted_content is not yet wired into
-   generation (that's Workstream C/D/E/F's job).
+   or Docling at all, and must behave exactly as it did before Phase 9 —
+   the "byte-for-byte identical" requirement.
+2. A turn WITH an attachment and a query routes through docling_extract
+   first, then into the real central routing (Phase 9 integration):
+   query_contextualization -> intent_classify -> ... -> generate, with
+   extracted_content actually reaching the classifier and (for a
+   web-eligible intent) generation. The exhaustive per-intent/per-branch
+   coverage (doc_only/web_only/both/ambiguous, the no-prompt flow, search
+   failure) lives in test_pipeline_integration.py — this file stays
+   focused on docling_extract_node's own routing.
 
 LLM/search/embedding seams are mocked the same way test_graph_pipeline.py
 already does; docling_service.extract is mocked here too (its own real-
@@ -91,12 +93,25 @@ def test_a_turn_with_no_attachment_key_at_all_behaves_identically_to_an_explicit
     assert result["answer"]
 
 
-def test_a_turn_with_an_attachment_routes_through_docling_extract_first_and_the_rest_of_the_graph_still_runs(mocker):
+def test_a_turn_with_an_attachment_routes_through_docling_extract_first_then_into_intent_classify(mocker):
+    """Phase 9 central integration: an attachment turn with a query no
+    longer falls through to the plain keyword_extraction/web_search chain
+    unaware of the document — it now genuinely reaches intent_classify_node
+    with the real extracted_content. Full per-intent branch coverage lives
+    in test_pipeline_integration.py; this test just confirms
+    docling_extract_node's own output correctly reaches that point.
+    """
+    from app.schemas import IntentClassification
+
     docling_extract_spy = mocker.patch(
         "app.graph.nodes.docling_service.extract",
         return_value=mocker.Mock(text="Extracted PDF body text.", num_pages=1, avg_chars_per_page=500, quality_ok=True),
     )
     colpali_spy = mocker.patch("app.graph.nodes.colpali_service.describe_scanned_document")
+    classify_spy = mocker.patch(
+        "app.llm_gateway.dispatch.generate_structured_router_only",
+        return_value=IntentClassification(intent="web_only"),
+    )
 
     attachment = {"filename": "report.pdf", "content_type": "application/pdf", "data": b"%PDF-1.4 fake bytes"}
     result = _run_graph(mocker, {"prompt": QUERY, "gemini_only": True, "attachment": attachment})
@@ -106,7 +121,11 @@ def test_a_turn_with_an_attachment_routes_through_docling_extract_first_and_the_
     assert result["extracted_content"] == "Extracted PDF body text."
     assert result["ingested_via"] == "docling"
     assert result["extraction_notice"] is None
-    # Downstream stages still ran normally, unaware of extracted_content
-    # (not wired into generation yet — Workstream C/D/E/F's job).
+
+    classify_spy.assert_called_once()
+    (classify_prompt, _schema), _ = classify_spy.call_args
+    assert "Extracted PDF body text." in classify_prompt  # the real extracted_content reached the classifier
+
+    assert result["intent"] == "web_only"
     assert result["answer"]
     assert result["citations"][0].url == "https://example.com/quantum-crypto"

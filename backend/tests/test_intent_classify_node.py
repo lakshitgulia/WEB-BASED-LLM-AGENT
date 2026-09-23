@@ -1,6 +1,10 @@
 """Tests for intent_classify_node (app/graph/nodes.py, DPR §20.6, Phase 9
-Workstream C). Mocks dispatch.generate_structured_router_only — this
-workstream's own new dispatch.py function — never a live call.
+Workstream C — updated by the Phase 9 central integration, which resolved
+the state["prompt"] vs. standalone_query ordering question: this node now
+reads state["standalone_query"], since the central pipeline.py wiring
+always runs query_contextualization_node before intent_classify_node on
+an attachment turn with a query. Mocks
+dispatch.generate_structured_router_only — never a live call.
 """
 
 import pytest
@@ -10,6 +14,7 @@ from app.schemas import IntentClassification
 
 STATE = {
     "prompt": "Does this contract's termination clause match current law?",
+    "standalone_query": "Does this contract's termination clause match current law?",
     "extracted_content": "Section 7: Either party may terminate with 30 days notice.",
 }
 
@@ -50,24 +55,27 @@ def test_intent_classify_node_calls_with_a_prompt_containing_both_query_and_extr
     assert router_only.call_count == 1
     (prompt, schema), _ = router_only.call_args
     assert schema is IntentClassification
-    assert STATE["prompt"] in prompt
+    assert STATE["standalone_query"] in prompt
     assert STATE["extracted_content"] in prompt
 
 
-def test_intent_classify_node_uses_state_prompt_not_standalone_query(mocker):
-    """Documented judgment call (see the node's docstring): this
-    workstream cannot assume ordering relative to query contextualization,
-    so it reads state["prompt"] unconditionally, even if a
-    standalone_query happens to also be present in state.
+def test_intent_classify_node_uses_standalone_query_not_the_raw_prompt(mocker):
+    """Phase 9 central integration's resolution of the ordering question
+    (see the node's docstring): pipeline.py always runs
+    query_contextualization_node before this node on an attachment turn
+    with a query, so this node reads the fully-resolved standalone_query
+    — not the raw, possibly-pronoun-laden original prompt — regardless of
+    whether the two happen to differ (e.g. a follow-up question on a
+    multi-turn attachment conversation).
     """
     router_only = mocker.patch(
         "app.llm_gateway.dispatch.generate_structured_router_only",
         return_value=IntentClassification(intent="doc_only"),
     )
-    state_with_both = dict(STATE, standalone_query="A totally different rewritten query")
+    state_with_different_values = dict(STATE, prompt="does it?", standalone_query="Does this contract's termination clause match current law?")
 
-    intent_classify_node(state_with_both)
+    intent_classify_node(state_with_different_values)
 
     (prompt, _schema), _ = router_only.call_args
-    assert STATE["prompt"] in prompt
-    assert "A totally different rewritten query" not in prompt
+    assert state_with_different_values["standalone_query"] in prompt
+    assert "does it?" not in prompt

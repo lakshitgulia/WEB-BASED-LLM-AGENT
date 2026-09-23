@@ -178,23 +178,34 @@ def test_empty_extracted_content_yields_no_keywords_and_an_honest_empty_query():
 
 def test_empty_standalone_query_is_not_swallowed_it_propagates_into_web_search_node(mocker):
     """Deterministic proof that nothing between this node and web_search_node
-    papers over the empty query with a placeholder: web_search_node calls
-    search_service.search("") exactly as it would for any other turn, and
-    when that raises (as Tavily really does -- see the live test below),
-    the exception is not caught anywhere in this path.
+    papers over the empty query with a placeholder: web_search_node still
+    calls search_service.search("") exactly as it would for any other turn.
+
+    Updated by the Phase 9 central integration (DPR §20.6's unified
+    web-search-failure rule): on a REAL no-prompt attachment turn (this
+    state now includes "attachment", which every real turn always has --
+    see app/graph/state.py), web_search_node no longer lets the exception
+    propagate raw. It catches it and returns web_search_status="failed",
+    the exact same outcome the prompt-present web_only/both flow produces
+    on a search failure (both flows converge on this one node -- see its
+    own docstring) -- proving this is genuinely one shared failure path,
+    not two independently-worded ones.
     """
     search_spy = mocker.patch(
         "app.services.search_service.search",
         side_effect=SearchServiceError("Error 400: Query is missing."),
     )
 
-    state = {"extracted_content": ""}
+    state = {
+        "extracted_content": "",
+        "attachment": {"filename": "scan.pdf", "content_type": "application/pdf", "data": b"fake"},
+    }
     state.update(no_prompt_attachment_node(state))
     assert state["standalone_query"] == ""
 
-    with pytest.raises(SearchServiceError, match="Query is missing"):
-        web_search_node(state)
+    result = web_search_node(state)
 
+    assert result == {"raw_results": [], "web_search_status": "failed"}
     search_spy.assert_called_once_with("")
 
 
@@ -205,18 +216,28 @@ def test_live_empty_query_really_does_fail_loudly_against_real_tavily():
     result set. This is the actual behavior DPR §18 flags as an unmitigated
     gap -- proven here against the real API, not assumed. Opt-in only
     (`pytest -m live`); requires a real TAVILY_API_KEY.
+
+    Updated by the Phase 9 central integration: on a real attachment turn,
+    web_search_node now converts this real failure into
+    web_search_status="failed" (DPR §20.6's unified rule) instead of
+    letting it propagate -- see the mocked version of this test above for
+    the full reasoning.
     """
     from app.config import get_settings
 
     if not get_settings().TAVILY_API_KEY:
         pytest.skip("requires a real TAVILY_API_KEY")
 
-    state = {"extracted_content": ""}
+    state = {
+        "extracted_content": "",
+        "attachment": {"filename": "scan.pdf", "content_type": "application/pdf", "data": b"fake"},
+    }
     state.update(no_prompt_attachment_node(state))
     assert state["standalone_query"] == ""
 
-    with pytest.raises(SearchServiceError, match="Query is missing"):
-        web_search_node(state)
+    result = web_search_node(state)
+
+    assert result == {"raw_results": [], "web_search_status": "failed"}
 
 
 # --- 3. the document-never-cited guarantee, proven end-to-end -------------------------------

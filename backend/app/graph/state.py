@@ -57,7 +57,17 @@ class GraphState(TypedDict, total=False):
     # DPR §20.6. Only ever populated on prompt-present attachment turns —
     # absent/None on prompt-absent attachment turns (the classifier is
     # bypassed entirely there, §20.2) and on ordinary non-attachment turns.
-    # Not yet consumed by pipeline.py's routing — that wiring lands
-    # centrally afterward, alongside two sibling workstreams (see
-    # intent_classify_node's docstring).
+    # Consumed by pipeline.py's central routing (Phase 9 integration) to
+    # branch after intent_classify_node/ask_web_or_doc_node.
     intent: Literal["doc_only", "web_only", "both", "ambiguous"]
+    # Phase 9 central integration (DPR §9's own field, reused verbatim, not
+    # invented here): "ran" (web_search_node completed normally) / "failed"
+    # (web_search_node caught a real failure on an attachment turn — see
+    # that node's docstring) / "skipped_doc_only" (doc_only intent never
+    # reaches web_search_node at all). Absent on a normal, non-attachment
+    # turn (unchanged — web_search_node only ever sets this when
+    # state.get("attachment") is truthy). Threaded through the graph for
+    # routing; NOT yet persisted to chat_log (DPR §9's own flagged gap —
+    # no migration tool exists for the new messages-table columns it
+    # describes, so this stays graph-internal for now).
+    web_search_status: Literal["ran", "failed", "skipped_doc_only"]

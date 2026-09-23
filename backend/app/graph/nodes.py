@@ -85,36 +85,31 @@ def docling_extract_node(state: GraphState) -> dict:
 
 def intent_classify_node(state: GraphState) -> dict:
     """DPR §20.6. Only ever invoked on prompt-present attachment turns —
-    the caller (wired centrally into app/graph/pipeline.py's routing, not
-    by this workstream — see this module's brief) is responsible for
-    skipping this node entirely on prompt-absent turns; §20.2's
-    handle_attachment pseudocode short-circuits before the classifier
-    would ever run when `not query or not query.strip()`.
+    app/graph/pipeline.py's central routing skips this node entirely on
+    prompt-absent turns; §20.2's handle_attachment pseudocode short-circuits
+    before the classifier would ever run when `not query or not
+    query.strip()`.
 
-    Reads state["prompt"], NOT state.get("standalone_query"), even though
-    the latter reads as "more contextualized." This is a deliberate
-    judgment call, made without visibility into the eventual central
-    wiring: DPR §20.1's flowchart puts intent_classify directly on the
-    HASQ -> IC edge, straight after extraction, with no query-
-    contextualization step shown on that edge at all — contextualization
-    is its own, separately-routed node (query_contextualization_node,
-    untouched by this workstream) that this workstream cannot assume runs
-    before intent_classify on an attachment turn, or in what order, once
-    the three concurrent Phase 9 workstreams are integrated. Depending on
-    state["standalone_query"] here would risk a KeyError if the final
-    wiring invokes this node first. state["prompt"] is always present the
-    moment an attachment turn starts (set by the endpoint before
-    graph.ainvoke — see app/graph/state.py), which makes it the safe,
-    defensible choice for this workstream in isolation.
+    Reads state["standalone_query"], not state["prompt"] (resolved during
+    Phase 9's central integration — see pipeline.py's ordering, which
+    always runs query_contextualization_node before this node on an
+    attachment turn with a query): the classifier should reason over the
+    SAME fully-resolved question the rest of the pipeline treats as
+    canonical, not the raw, possibly-pronoun-laden original prompt (e.g. a
+    follow-up like "does this match what it says?" on a multi-turn
+    attachment conversation). Originally read state["prompt"] when this
+    node was built in isolation (Workstream C) without visibility into the
+    final wiring order — now that the order is fixed centrally,
+    standalone_query is always populated by the time this node runs.
 
-    Calls dispatch.generate_structured_router_only() (this workstream's
-    new, additive dispatch.py function) rather than generate_structured():
+    Calls dispatch.generate_structured_router_only() (Workstream C's
+    additive dispatch.py function) rather than generate_structured():
     DPR §20.6 requires the intent classifier to skip Gemini unconditionally
     to conserve its daily quota, not just fall through to it on failure.
     """
-    prompt = state["prompt"]
+    query = state["standalone_query"]
     extracted_content = state["extracted_content"]
-    rendered_prompt = intent_classifier_service.build_prompt(prompt, extracted_content)
+    rendered_prompt = intent_classifier_service.build_prompt(query, extracted_content)
     result = dispatch.generate_structured_router_only(rendered_prompt, IntentClassification)
     return {"intent": result.intent}
 
@@ -128,6 +123,85 @@ _AMBIGUOUS_CHOICE_TO_INTENT = {
     "web_search": "web_only",
     "document_only": "doc_only",
 }
+
+
+def attachment_keyword_extraction_node(state: GraphState) -> dict:
+    """Phase 9 central integration, DPR §20.2's pseudocode: for a
+    prompt-present attachment turn whose (confident or resumed) intent is
+    "web_only" or "both", keywords come from BOTH the query and the
+    document's extracted content together — "keywords = extract_keywords
+    (extracted_content, query) # v9: both sources" — more signal than
+    either source alone. Reuses keyword_extraction.extract() (the same
+    YAKE pipeline every other node already uses) on a combined text blob;
+    no second keyword-extraction implementation. Replaces, for this one
+    branch, what the plain keyword_extraction_node (unmodified, still used
+    by every ordinary non-attachment turn) would otherwise do.
+    """
+    combined = f"{state['standalone_query']}\n\n{state['extracted_content']}"
+    return {"keywords": keyword_extraction.extract(combined)}
+
+
+def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
+    """Phase 9 central integration — DPR §20.1's CHUNKDOC reconvergence
+    point ("Chunk + embed doc text -> Chroma"), generalized to cover both
+    "doc_only" (document alone) and "both" (document + the web results
+    already ranked/filtered by rank_filter_node) intents in one node,
+    rather than two near-duplicate ones.
+
+    Reuses embedding_service.embed_and_retrieve() completely unmodified —
+    no new chunking/embedding logic — by wrapping the document's
+    extracted_content as a single synthetic search_service.SearchResult
+    (url="attachment://<filename>"). For "both", this synthetic result is
+    combined with the real state["filtered_results"] into ONE source list
+    passed to embed_and_retrieve, so document and web chunks are chunked,
+    embedded, and similarity-searched together and compete for the same
+    top-k retrieval slots by actual relevance — not a hardcoded split
+    between "some document chunks" and "some web chunks".
+
+    Known, deliberately unresolved rough edge (not silently glossed over):
+    a document-sourced citation's `url` is the synthetic
+    "attachment://<filename>" scheme, which is not a real, clickable link.
+    The existing citation_assembly_node/frontend have no special handling
+    for this yet — DPR does not specify a citation format for document
+    sources, and building that UI treatment is out of this pass's scope
+    (central backend routing), not something to invent unreviewed here.
+
+    Only ever reads state["filtered_results"] when intent == "both" — for
+    "doc_only", web_search_node/rank_filter_node never ran, so
+    state["filtered_results"] does not exist and must not be touched.
+    Correspondingly sets ranked_results=[] for doc_only (persist_turn_node
+    reads it unconditionally, and rank_filter_node — the node that
+    normally sets it — never ran on that path), but never overwrites the
+    real ranked_results "both" already has from rank_filter_node.
+    """
+    attachment = state["attachment"]
+    document_source = search_service.SearchResult(
+        title=attachment["filename"] or "Uploaded document",
+        url=f"attachment://{attachment['filename'] or 'document'}",
+        content=state["extracted_content"],
+    )
+    sources = [document_source]
+    if state["intent"] == "both":
+        sources += state["filtered_results"]
+
+    result = embedding_service.embed_and_retrieve(
+        state["standalone_query"],
+        sources,
+        keywords=state.get("keywords", []),
+        session_id=state["session_id"],
+        turn_id=state["turn_id"],
+    )
+    updates = {"chunks": result.chunks, "retrieved_chunks": result.retrieved_chunks}
+    if "ranked_results" not in state:
+        # doc_only: web_search_node/rank_filter_node/keyword_extraction never
+        # ran on this path — DPR §20.2's own pseudocode sets keywords=None
+        # for doc_only, and generate_node reads state["keywords"]
+        # unconditionally (both its gemini_only and gateway branches), so
+        # this must default it rather than leave it missing.
+        updates["ranked_results"] = []
+        updates["web_search_status"] = "skipped_doc_only"
+        updates["keywords"] = state.get("keywords", [])
+    return updates
 
 
 def ask_web_or_doc_node(state: GraphState) -> dict:
@@ -289,7 +363,71 @@ def web_search_node(state: GraphState) -> dict:
     # a turn the gateway could actually still answer.
     if state.get("gemini_only"):
         llm_client.ensure_generation_capacity()
-    return {"raw_results": search_service.search(state["standalone_query"])}
+
+    if not state.get("attachment"):
+        # Unchanged, pre-Phase-9 behavior for every ordinary (non-attachment)
+        # turn: a Tavily failure propagates as a real exception, exactly as
+        # it always has. DPR §20.6's unified "tell the user plainly, don't
+        # silently fall back" rule is scoped to the two attachment flows
+        # only — this project has no existing handling for a plain-chat
+        # search failure, and inventing one here would be an unrelated,
+        # unrequested behavior change to an already-working path.
+        return {"raw_results": search_service.search(state["standalone_query"])}
+
+    # Phase 9 central integration (DPR §20.6): both attachment flows
+    # (prompt-present web_only/both, and prompt-absent) converge on this
+    # exact node before diverging again, which is what makes "identical
+    # behavior in both flows" achievable with one code path instead of two
+    # separately-worded ad-hoc ones. "Errors out or returns nothing usable"
+    # (DPR's own phrasing) covers both a real SearchServiceError AND a
+    # genuinely empty (but non-erroring) result set — an attachment turn
+    # with zero real search grounding is exactly the situation DPR wants
+    # surfaced, not silently generated into a citation-free, low-quality
+    # answer.
+    try:
+        raw_results = search_service.search(state["standalone_query"])
+    except search_service.SearchServiceError:
+        return {"raw_results": [], "web_search_status": "failed"}
+
+    if not raw_results:
+        return {"raw_results": [], "web_search_status": "failed"}
+
+    return {"raw_results": raw_results, "web_search_status": "ran"}
+
+
+_SEARCH_FAILURE_MESSAGE = (
+    "I wasn't able to search the web for this right now — the search service isn't responding. "
+    "Please try again in a moment."
+)
+
+
+def report_search_failure_node(state: GraphState) -> dict:
+    """DPR §20.6: "if Tavily errors out or returns nothing usable, the
+    system does not silently fall back to the document in either flow. It
+    tells the user plainly that web search isn't working right now."
+
+    Reached only via web_search_node's web_search_status="failed" (both
+    attachment flows converge on that one node — see its docstring — so
+    this is genuinely one shared message, not two independently-worded
+    ones). Ends the turn here, skipping generate_node/citation_assembly_node
+    entirely (there is nothing to generate from or assemble citations for).
+
+    Deliberately NOT implemented here: DPR also says the system "offers to
+    answer from the document only if the user explicitly asks." That is a
+    second ask/resume-style interaction (the user must be asked, and the
+    turn must pause for their answer) — real additional interactive work
+    of the same shape as the ambiguous-intent ask/resume mechanism
+    (ask_web_or_doc_node), not something this central-wiring pass invents
+    as a side effect. Left as Workstream F's remaining, explicitly flagged
+    scope; this node only ever tells the user plainly and stops, never
+    silently falling back to the document either.
+    """
+    return {
+        "answer": _SEARCH_FAILURE_MESSAGE,
+        "citations": [],
+        "retrieved_chunks": [],
+        "ranked_results": [],
+    }
 
 
 def rank_filter_node(state: GraphState) -> dict:
