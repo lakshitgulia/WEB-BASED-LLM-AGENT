@@ -34,9 +34,24 @@ class GraphState(TypedDict, total=False):
     # turn. Routes START -> docling_extract instead of straight into
     # query_contextualization (see app/graph/pipeline.py::_route_from_start).
     attachment: AttachmentInput | None
-    # Set by docling_extract_node (app/graph/nodes.py). Not yet consumed by
-    # anything downstream in this workstream — see that node's docstring.
+    # Set by docling_extract_node (app/graph/nodes.py) on every attachment
+    # turn, regardless of whether the extracted text ends up used in the
+    # final answer — purely a record of HOW extraction happened.
     extracted_content: str
+    extraction_method: Literal["docling", "colpali_vision"]
+    # Phase 9 bugfix: DISTINCT from extraction_method above. Only set by
+    # attachment_chunk_embed_retrieve_node (app/graph/nodes.py), copied from
+    # extraction_method, because that is the one node that actually folds
+    # document content into the answer (doc_only/both intent, or F's
+    # "use_document" resume). Absent for every turn that never reaches that
+    # node — a web_only answer, or a declined search-failure offer — so
+    # ChatResponse.ingested_via (app/core/concurrency.py) correctly reflects
+    # "did this answer actually use the document" rather than "was a file
+    # attached at all". A prior version of this field was set unconditionally
+    # by docling_extract_node and blindly forwarded to the API response,
+    # which produced a real, user-visible bug: a declined document offer, or
+    # any successful web_only answer, showed a "From your document" badge on
+    # a response that never touched the document.
     ingested_via: Literal["docling", "colpali_vision"]
     # Set ONLY when ColPali was needed but unavailable (DPR §20.4) and
     # docling_extract_node degraded to Docling's own (possibly poor) text
