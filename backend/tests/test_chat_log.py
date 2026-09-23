@@ -214,3 +214,114 @@ def test_rename_session_changes_the_title_but_not_the_last_updated_time_or_order
 def test_rename_session_returns_none_for_an_unknown_id():
     factory = _isolated_session_factory()
     assert chat_log.rename_session("does-not-exist", "x", session_factory=factory) is None
+
+
+# --- Phase 9 gap closure: web_search_status persistence + the existing-database migration ---
+
+
+def test_web_search_status_survives_a_real_reconnect_to_the_same_db_file(tmp_path):
+    """Not an in-memory DB (every other test in this file uses one) --
+    this proves the value is actually durable on disk, read back through a
+    genuinely NEW engine/connection to the same file, not just still
+    sitting in the first connection's memory.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    db_path = tmp_path / "real.db"
+    engine1 = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    chat_log.Base.metadata.create_all(engine1)
+    factory1 = sessionmaker(bind=engine1)
+    session_id = chat_log.ensure_session(session_factory=factory1)
+    chat_log.append_message(session_id, role="user", content="q", session_factory=factory1)
+    chat_log.append_message(
+        session_id, role="assistant", content="a", web_search_status="ran", session_factory=factory1
+    )
+    engine1.dispose()  # closes every connection -- nothing left in memory
+
+    engine2 = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    factory2 = sessionmaker(bind=engine2)
+
+    history = chat_log.get_history(session_id, session_factory=factory2)
+
+    assert history[0]["web_search_status"] is None  # the user message
+    assert history[1]["web_search_status"] == "ran"  # the assistant message
+
+
+def test_migration_adds_the_missing_column_to_an_existing_database():
+    """The exact scenario this checkpoint exists for: a database created
+    BEFORE web_search_status was part of the model (this project's own
+    app.db, with real history, is one) -- create_all() alone would do
+    nothing for it (see _ensure_web_search_status_column's docstring), so
+    this builds that pre-migration schema by hand and proves the real
+    migration function fixes it in place, without losing what's already
+    there.
+    """
+    from sqlalchemy import create_engine, inspect, text
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, user_id TEXT, created_at TEXT, title TEXT)"))
+        conn.execute(
+            text(
+                "CREATE TABLE messages (message_id TEXT PRIMARY KEY, session_id TEXT, role TEXT, "
+                "content TEXT, created_at TEXT)"  # deliberately missing web_search_status
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE citations (citation_id TEXT PRIMARY KEY, message_id TEXT, url TEXT, "
+                "title TEXT, snippet TEXT)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE consulted_sources (consulted_source_id TEXT PRIMARY KEY, message_id TEXT, "
+                "rank INTEGER, url TEXT, title TEXT)"
+            )
+        )
+        conn.execute(
+            text("INSERT INTO sessions (session_id, title) VALUES ('s1', 'Pre-existing session')")
+        )
+        conn.execute(
+            text(
+                "INSERT INTO messages (message_id, session_id, role, content) "
+                "VALUES ('m1', 's1', 'user', 'a message from before this column existed')"
+            )
+        )
+
+    columns_before = {col["name"] for col in inspect(engine).get_columns("messages")}
+    assert "web_search_status" not in columns_before
+
+    chat_log._ensure_web_search_status_column(engine)
+
+    columns_after = {col["name"] for col in inspect(engine).get_columns("messages")}
+    assert "web_search_status" in columns_after
+
+    # The pre-existing row survived, untouched, with the new column simply
+    # absent (NULL) on it -- not dropped, not corrupted.
+    factory = sessionmaker(bind=engine)
+    history = chat_log.get_history("s1", session_factory=factory)
+    assert history[0]["content"] == "a message from before this column existed"
+    assert history[0]["web_search_status"] is None
+
+    # A genuine new write on this now-migrated engine works normally too.
+    chat_log.append_message("s1", role="assistant", content="new", web_search_status="failed", session_factory=factory)
+    history = chat_log.get_history("s1", session_factory=factory)
+    assert history[1]["web_search_status"] == "failed"
+
+
+def test_migration_is_a_noop_on_a_fresh_database_that_already_has_the_column():
+    """The other half of the same guarantee: create_all() on a brand-new
+    database already includes web_search_status (it's a real column on
+    the current Message model) -- the migration function must recognize
+    that and do nothing, not attempt a duplicate ALTER TABLE (which SQLite
+    would reject outright).
+    """
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    chat_log.Base.metadata.create_all(engine)
+
+    chat_log._ensure_web_search_status_column(engine)  # must not raise

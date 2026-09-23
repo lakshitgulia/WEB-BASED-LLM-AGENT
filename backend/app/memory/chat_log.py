@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, timezone
 from functools import lru_cache
 
-from sqlalchemy import ForeignKey, create_engine
+from sqlalchemy import ForeignKey, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from app.config import get_settings
@@ -39,6 +39,13 @@ class Message(Base):
     role: Mapped[str] = mapped_column()  # "user" | "assistant"
     content: Mapped[str] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(default=_now)
+    # Phase 9 gap closure (DPR's own already-flagged gap): DPR §20.6's
+    # "ran" / "failed" / "skipped_doc_only" graph-state value, persisted so
+    # a reloaded past turn still shows what actually happened with web
+    # search -- previously only lived in-memory for the duration of one
+    # turn. None on a user message and on any turn from before this
+    # column existed (see get_engine()'s migration).
+    web_search_status: Mapped[str | None] = mapped_column(default=None)
 
     session: Mapped["Session"] = relationship(back_populates="messages")
     citations: Mapped[list["CitationRecord"]] = relationship(back_populates="message", cascade="all, delete-orphan")
@@ -83,12 +90,33 @@ class ConsultedSourceRecord(Base):
     message: Mapped["Message"] = relationship(back_populates="sources_consulted")
 
 
+def _ensure_web_search_status_column(engine) -> None:
+    """Phase 9 gap closure: Base.metadata.create_all() only issues CREATE
+    TABLE for tables that don't exist yet -- it never alters an already-
+    existing table's columns. A database from before this column existed
+    (this project's own local app.db, with real session history, is one)
+    would otherwise be missing it forever, and the first read/write would
+    fail with "no such column". One idempotent ALTER TABLE, checked via
+    inspect() so it only ever runs when the column is genuinely absent --
+    a fresh database gets it directly from create_all() above instead,
+    making this a no-op there. Not a general migration framework
+    (Alembic): this project has exactly one schema change so far, and
+    versioned migration history/rollback isn't a real need at that scale.
+    """
+    inspector = inspect(engine)
+    columns = {col["name"] for col in inspector.get_columns("messages")}
+    if "web_search_status" not in columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE messages ADD COLUMN web_search_status TEXT"))
+
+
 @lru_cache
 def get_engine():
     settings = get_settings()
     connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
     engine = create_engine(settings.DATABASE_URL, connect_args=connect_args)
     Base.metadata.create_all(engine)
+    _ensure_web_search_status_column(engine)
     return engine
 
 
@@ -123,11 +151,12 @@ def append_message(
     content: str,
     citations: list[dict] | None = None,
     sources_consulted: list[dict] | None = None,
+    web_search_status: str | None = None,
     session_factory=None,
 ) -> str:
     factory = session_factory or get_session_factory()
     with factory() as db:
-        message = Message(session_id=session_id, role=role, content=content)
+        message = Message(session_id=session_id, role=role, content=content, web_search_status=web_search_status)
         db.add(message)
         db.flush()  # populate message.message_id before attaching citations
         for citation in citations or []:
@@ -204,6 +233,7 @@ def get_history(session_id: str, session_factory=None) -> list[dict]:
                 "role": message.role,
                 "content": message.content,
                 "created_at": message.created_at,
+                "web_search_status": message.web_search_status,
                 "citations": [
                     {
                         "citation_id": citation.citation_id,
