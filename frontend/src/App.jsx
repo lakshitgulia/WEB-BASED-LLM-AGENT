@@ -16,6 +16,7 @@ export default function App() {
     errorMessage,
     sendMessage,
     sendAttachment,
+    resolveChoice,
     stopGenerating,
     retry,
     newChat,
@@ -29,6 +30,14 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const isGenerating = Boolean(statusText);
+  // An unresolved "choice" message (Phase 9 Workstreams D/F's binary asks)
+  // pauses the turn on the backend thread — a new message sent in the
+  // meantime would target that same thread without a Command(resume=...),
+  // an interaction LangGraph's pause/resume contract was never built or
+  // tested for, so sending is blocked until the choice is answered. Kept
+  // separate from isGenerating so InputBar's Stop button (which only makes
+  // sense mid-stream) doesn't appear for this case.
+  const hasPendingChoice = messages.some((m) => m.role === "choice" && !m.resolvedChoice);
 
   useEffect(() => {
     refreshSessions();
@@ -36,7 +45,7 @@ export default function App() {
 
   function handleSend(text) {
     const message = (text ?? input).trim();
-    if (isGenerating) return;
+    if (isGenerating || hasPendingChoice) return;
     if (!message && !file) return; // file-only submission is valid; empty-both is not
     setInput("");
     if (file) {
@@ -83,12 +92,14 @@ export default function App() {
           errorMessage={errorMessage}
           onRetry={retry}
           onPickSuggestion={handleSend}
+          onChooseOption={resolveChoice}
         />
         <InputBar
           value={input}
           onChange={setInput}
           onSend={() => handleSend()}
           isGenerating={isGenerating}
+          disabled={hasPendingChoice}
           onStop={stopGenerating}
           file={file}
           onFileChange={setFile}

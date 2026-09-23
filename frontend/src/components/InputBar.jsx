@@ -6,7 +6,7 @@ import Icon from "./Icon.jsx";
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // 20MB
 const ACCEPTED_EXTENSIONS = [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".docx", ".txt"];
 
-export default function InputBar({ value, onChange, onSend, isGenerating, onStop, file, onFileChange }) {
+export default function InputBar({ value, onChange, onSend, isGenerating, disabled = false, onStop, file, onFileChange }) {
   const [fileWarning, setFileWarning] = useState(null);
   const fileInputRef = useRef(null);
   const canSend = Boolean(value.trim() || file);
@@ -14,7 +14,7 @@ export default function InputBar({ value, onChange, onSend, isGenerating, onStop
   function handleKeyDown(e) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (canSend && !isGenerating) onSend();
+      if (canSend && !isGenerating && !disabled) onSend();
     }
   }
 
@@ -74,7 +74,7 @@ export default function InputBar({ value, onChange, onSend, isGenerating, onStop
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={isGenerating}
+            disabled={isGenerating || disabled}
             title="Attach a file"
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-outline transition-colors hover:bg-surface-container-low hover:text-on-surface disabled:opacity-40"
           >
@@ -100,7 +100,7 @@ export default function InputBar({ value, onChange, onSend, isGenerating, onStop
           <button
             type="button"
             onClick={onSend}
-            disabled={isGenerating || !canSend}
+            disabled={isGenerating || disabled || !canSend}
             title="Send"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-container text-on-primary shadow-sm transition-all hover:opacity-95 active:scale-95 disabled:opacity-40"
           >
