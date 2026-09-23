@@ -122,3 +122,17 @@ export async function sendAttachment(file, message, sessionId, { signal } = {}) 
   }
   return res.json();
 }
+
+/**
+ * POST /chat/resume — continues a turn that paused on one of the two
+ * binary asks (DPR §20.6/v11 ambiguous intent, or §20.6 search-failure
+ * document offer). `choice` must be one of the four ChatResumeRequest
+ * literals the backend accepts; whichever ask is actually pending
+ * validates it's one of *its own* two choices. Resolves with the same
+ * ChatResponse shape `sendAttachment` does — `awaiting_choice` may be set
+ * again if the resumed turn pauses on a second ask, otherwise it's the
+ * final answer.
+ */
+export function resumeChat(sessionId, choice) {
+  return request("/chat/resume", { method: "POST", body: JSON.stringify({ session_id: sessionId, choice }) });
+}
