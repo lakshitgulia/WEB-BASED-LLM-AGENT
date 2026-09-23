@@ -59,7 +59,7 @@ async def test_stream_emits_status_events_in_pipeline_order_then_done(mocker):
 
     done_payload = parsed[3][1]
     assert done_payload["answer"] == "Hello [1]."
-    assert done_payload["citations"] == [{"index": 1, "url": "https://a.example", "title": "A"}]
+    assert done_payload["citations"] == [{"index": 1, "url": "https://a.example", "title": "A", "snippet": None}]
     assert done_payload["sources_consulted"] == [{"rank": 1, "url": "https://a.example", "title": "A"}]
     assert done_payload["session_id"] == "stream-session-id"
 

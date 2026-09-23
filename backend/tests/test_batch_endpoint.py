@@ -102,7 +102,7 @@ def test_batch_runs_different_sessions_concurrently_with_no_cross_contamination(
     for topic, result in zip(TOPICS, results):
         assert result["answer"] == topic["answer"]
         assert result["citations"] == [
-            {"index": 1, "url": topic["raw_results"][0].url, "title": topic["raw_results"][0].title}
+            {"index": 1, "url": topic["raw_results"][0].url, "title": topic["raw_results"][0].title, "snippet": None}
         ]
         session_ids.add(result["session_id"])
 

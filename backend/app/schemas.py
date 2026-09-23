@@ -8,6 +8,14 @@ class Citation(BaseModel):
     index: int
     url: str
     title: str
+    # Phase 9 gap closure: only set when `url` uses the synthetic
+    # "attachment://<filename>" scheme (app/graph/nodes.py::
+    # attachment_chunk_embed_retrieve_node) -- that scheme isn't a real,
+    # navigable link, so the frontend needs the actual retrieved chunk text
+    # to show something genuinely useful instead of a dead link. None for
+    # every real web citation, which already has a working url and needs
+    # nothing extra.
+    snippet: str | None = None
 
 
 class SourceConsulted(BaseModel):

@@ -23,7 +23,7 @@ def test_chat_creates_a_new_session_and_returns_it(mocker):
     assert response.status_code == 200
     body = response.json()
     assert body["answer"] == "Paris is the capital of France [1]."
-    assert body["citations"] == [{"index": 1, "url": "https://geo.example", "title": "Geo"}]
+    assert body["citations"] == [{"index": 1, "url": "https://geo.example", "title": "Geo", "snippet": None}]
     assert body["sources_consulted"] == [{"rank": 1, "url": "https://geo.example", "title": "Geo"}]
     assert body["session_id"] == "new-session-id"
 

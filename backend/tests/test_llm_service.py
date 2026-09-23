@@ -51,7 +51,12 @@ def test_generate_answer_returns_the_exact_structured_schema_fields():
     result = generate_answer("question", chunks, llm=llm)
 
     assert set(AnswerWithCitations.model_fields.keys()) == {"answer", "citations"}
-    assert set(Citation.model_fields.keys()) == {"index", "url", "title"}
+    # `snippet` (Phase 9 gap closure) has a default, so it's never required
+    # of the LLM, and citation_assembly_node always overwrites it with the
+    # real retrieved-chunk text anyway -- exactly the same trust boundary
+    # this schema already has for `url`/`title` (also LLM-supplied here,
+    # also always overwritten downstream, never taken at face value).
+    assert set(Citation.model_fields.keys()) == {"index", "url", "title", "snippet"}
     assert result.answer == "answer [1]"
     assert result.citations[0].index == 1
 
