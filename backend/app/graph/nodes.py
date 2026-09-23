@@ -6,6 +6,8 @@ from app.graph.state import GraphState
 from app.llm_gateway import dispatch
 from app.schemas import (
     AMBIGUOUS_INTENT_QUESTION,
+    SEARCH_FAILURE_DOCUMENT_OFFER_CHOICES,
+    SEARCH_FAILURE_DOCUMENT_OFFER_QUESTION,
     AnswerWithCitations,
     Citation,
     IntentClassification,
@@ -169,10 +171,17 @@ def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
     Only ever reads state["filtered_results"] when intent == "both" — for
     "doc_only", web_search_node/rank_filter_node never ran, so
     state["filtered_results"] does not exist and must not be touched.
-    Correspondingly sets ranked_results=[] for doc_only (persist_turn_node
-    reads it unconditionally, and rank_filter_node — the node that
-    normally sets it — never ran on that path), but never overwrites the
-    real ranked_results "both" already has from rank_filter_node.
+
+    Also reached a THIRD way (Phase 9 Workstream F): report_search_failure_node
+    resumed with "use_document", which sets intent="doc_only" after a REAL
+    search failure — web_search_node already ran (and failed) on that path,
+    so web_search_status is already "failed" in state, not absent. Each
+    default below is therefore its own independent "not already set" check,
+    not one bundled condition — overwriting a real "failed" status with
+    "skipped_doc_only" would misrepresent what actually happened (a search
+    WAS attempted, and the document is being used only because the user
+    explicitly asked after being told it failed — DPR §20.6's fallback
+    condition — not because doc_only skipped search from the start).
     """
     attachment = state["attachment"]
     document_source = search_service.SearchResult(
@@ -193,14 +202,27 @@ def attachment_chunk_embed_retrieve_node(state: GraphState) -> dict:
     )
     updates = {"chunks": result.chunks, "retrieved_chunks": result.retrieved_chunks}
     if "ranked_results" not in state:
-        # doc_only: web_search_node/rank_filter_node/keyword_extraction never
-        # ran on this path — DPR §20.2's own pseudocode sets keywords=None
-        # for doc_only, and generate_node reads state["keywords"]
-        # unconditionally (both its gemini_only and gateway branches), so
-        # this must default it rather than leave it missing.
+        # rank_filter_node never ran on either the pure doc_only path or
+        # the post-search-failure fallback path — persist_turn_node reads
+        # this unconditionally, so it must be defaulted rather than left
+        # missing. Never overwrites the real ranked_results "both" already
+        # has from rank_filter_node.
         updates["ranked_results"] = []
+    if "web_search_status" not in state:
+        # Only the pure doc_only path (classifier or ambiguous-ask
+        # resolved straight to doc_only, no search ever attempted) reaches
+        # this — the search-failure fallback path already has
+        # web_search_status="failed" set for real, which must survive
+        # unchanged (see this function's docstring).
         updates["web_search_status"] = "skipped_doc_only"
-        updates["keywords"] = state.get("keywords", [])
+    if "keywords" not in state:
+        # DPR §20.2's own pseudocode sets keywords=None for doc_only, and
+        # generate_node reads state["keywords"] unconditionally (both its
+        # gemini_only and gateway branches) — but the search-failure
+        # fallback path already has real keywords set (from whichever of
+        # attachment_keyword_extraction_node/no_prompt_attachment_node ran
+        # before the failed search), which must survive unchanged too.
+        updates["keywords"] = []
     return updates
 
 
@@ -395,35 +417,70 @@ def web_search_node(state: GraphState) -> dict:
     return {"raw_results": raw_results, "web_search_status": "ran"}
 
 
-_SEARCH_FAILURE_MESSAGE = (
+_SEARCH_FAILURE_DECLINED_MESSAGE = (
     "I wasn't able to search the web for this right now — the search service isn't responding. "
     "Please try again in a moment."
 )
 
+# DPR §20.6/v11 — mirrors _AMBIGUOUS_CHOICE_TO_INTENT's pattern exactly:
+# "use_document" resumes into the SAME intent="doc_only" shape a confident
+# classification (or the ambiguous-ask's "document_only" choice) would have
+# produced, so _route_by_intent (pipeline.py) routes it through the
+# existing, unmodified attachment_chunk_embed_retrieve_node -- no second
+# "answer from the document" implementation.
+_SEARCH_FAILURE_CHOICE_TO_INTENT = {"use_document": "doc_only"}
+
 
 def report_search_failure_node(state: GraphState) -> dict:
-    """DPR §20.6: "if Tavily errors out or returns nothing usable, the
-    system does not silently fall back to the document in either flow. It
-    tells the user plainly that web search isn't working right now."
+    """DPR §20.6, Phase 9 Workstream F (completing the central-integration
+    pass's explicitly flagged remaining scope): "if Tavily errors out or
+    returns nothing usable, the system does not silently fall back to the
+    document in either flow. It tells the user plainly... and offers to
+    answer from the document only if the user explicitly asks — never
+    automatically, and never silently."
 
     Reached only via web_search_node's web_search_status="failed" (both
     attachment flows converge on that one node — see its docstring — so
-    this is genuinely one shared message, not two independently-worded
-    ones). Ends the turn here, skipping generate_node/citation_assembly_node
-    entirely (there is nothing to generate from or assemble citations for).
+    this is genuinely one shared ask, not two independently-worded ones).
 
-    Deliberately NOT implemented here: DPR also says the system "offers to
-    answer from the document only if the user explicitly asks." That is a
-    second ask/resume-style interaction (the user must be asked, and the
-    turn must pause for their answer) — real additional interactive work
-    of the same shape as the ambiguous-intent ask/resume mechanism
-    (ask_web_or_doc_node), not something this central-wiring pass invents
-    as a side effect. Left as Workstream F's remaining, explicitly flagged
-    scope; this node only ever tells the user plainly and stops, never
-    silently falling back to the document either.
+    Mechanism: identical pattern to ask_web_or_doc_node (DPR §20.6/v11,
+    Workstream D) — same interrupt()/Command(resume=...) round trip,
+    already proven live against this project's installed langgraph (see
+    that node's docstring for the full mechanism writeup; not repeated
+    here). The ONE combined interrupt() payload carries both the plain
+    failure notice AND the yes/no ask (DPR's "tells the user plainly...
+    and offers" is one interaction here, not two separate turns) —
+    ChatChoicePrompt.question is the full sentence including the notice.
+
+    Two real outcomes on resume:
+    - "use_document": sets intent="doc_only", routed by pipeline.py's
+      existing _route_by_intent into attachment_chunk_embed_retrieve_node
+      — reusing the exact same document-answer path a confident doc_only
+      classification already uses, not a second implementation.
+    - "decline": ends the turn with the plain failure notice alone,
+      exactly as this node's pre-Workstream-F behavior did — no citations,
+      no chunks, generate_node/citation_assembly_node still never run.
+
+    An invalid choice raises rather than silently defaulting — same
+    defense-in-depth reasoning as ask_web_or_doc_node: the real barrier is
+    ChatResumeRequest.choice's Literal at the API layer, but this project's
+    convention (established by Workstream D) is that the node itself never
+    silently maps an unrecognized value onto some default outcome either.
     """
+    choice = interrupt(
+        {
+            "question": SEARCH_FAILURE_DOCUMENT_OFFER_QUESTION,
+            "options": list(SEARCH_FAILURE_DOCUMENT_OFFER_CHOICES),
+        }
+    )
+    if choice not in SEARCH_FAILURE_DOCUMENT_OFFER_CHOICES:
+        raise ValueError(f"invalid search-failure document-offer choice: {choice!r}")
+
+    if choice == "use_document":
+        return {"intent": _SEARCH_FAILURE_CHOICE_TO_INTENT[choice]}
+
     return {
-        "answer": _SEARCH_FAILURE_MESSAGE,
+        "answer": _SEARCH_FAILURE_DECLINED_MESSAGE,
         "citations": [],
         "retrieved_chunks": [],
         "ranked_results": [],

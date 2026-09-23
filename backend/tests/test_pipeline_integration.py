@@ -258,7 +258,12 @@ def test_no_prompt_attachment_turn_skips_contextualization_and_intent_classify_e
 # --- unified web-search-failure handling: identical in both flows --------------------------
 
 
-def test_search_failure_produces_the_identical_message_in_both_attachment_flows(mocker):
+def test_search_failure_pauses_with_the_identical_offer_in_both_attachment_flows(mocker):
+    """Phase 9 Workstream F: a real search failure no longer answers
+    immediately -- it pauses (interrupt()), telling the user plainly AND
+    offering the document fallback in one combined ask, identical wording
+    regardless of which flow reached it.
+    """
     _mock_docling(mocker)
     mocker.patch("app.memory.chat_log.append_message")
 
@@ -299,17 +304,104 @@ def test_search_failure_produces_the_identical_message_in_both_attachment_flows(
         )
     )
 
-    assert result_no_prompt["web_search_status"] == "failed"
-    assert result_web_only["web_search_status"] == "failed"
-    # The literal, user-facing message: identical, not two independently-worded ones.
-    assert result_no_prompt["answer"] == result_web_only["answer"]
-    assert "wasn't able to search the web" in result_no_prompt["answer"]
-    # Never a silent fallback to the document: no citations, no retrieved
-    # chunks, generate_node/citation_assembly_node never ran.
-    assert result_no_prompt["citations"] == []
-    assert result_web_only["citations"] == []
-    assert result_no_prompt["retrieved_chunks"] == []
-    assert result_web_only["retrieved_chunks"] == []
+    # Both PAUSE, never answer immediately or silently fall back.
+    assert "__interrupt__" in result_no_prompt
+    assert "__interrupt__" in result_web_only
+    question_a = result_no_prompt["__interrupt__"][0].value["question"]
+    question_b = result_web_only["__interrupt__"][0].value["question"]
+    assert question_a == question_b, "the literal, user-facing offer must be identical, not two independently-worded ones"
+    assert "wasn't able to search the web" in question_a
+    assert result_no_prompt["__interrupt__"][0].value["options"] == ["use_document", "decline"]
+    assert result_web_only["__interrupt__"][0].value["options"] == ["use_document", "decline"]
+
+    # Declining ends the turn with the plain notice alone -- no silent
+    # document fallback, no citations, no retrieved chunks either way.
+    declined_a = asyncio.run(graph_a.ainvoke(Command(resume="decline"), config={"configurable": {"thread_id": thread_a}}))
+    declined_b = asyncio.run(graph_b.ainvoke(Command(resume="decline"), config={"configurable": {"thread_id": thread_b}}))
+    assert declined_a["answer"] == declined_b["answer"]
+    assert declined_a["citations"] == []
+    assert declined_b["citations"] == []
+    assert declined_a["retrieved_chunks"] == []
+    assert declined_b["retrieved_chunks"] == []
+
+
+def _run_graph_with_failing_search(mocker, initial_state: dict):
+    """Like _run_graph, but with search_service.search raising for real,
+    for the duration of the initial (pausing) call. NOT _run_graph +
+    a follow-up mocker.patch: _run_graph's own _base_mocks call would
+    silently win and mask the failure if the error-mock were applied
+    before it, since the later mocker.patch call is the one that sticks.
+    """
+    from app.services.search_service import SearchServiceError
+
+    mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
+    mocker.patch("app.services.llm_service._build_llm", return_value=FakeStructuredLLM())
+    mocker.patch("app.memory.chat_log.append_message")
+    search_spy = mocker.patch(
+        "app.services.search_service.search", side_effect=SearchServiceError("simulated outage")
+    )
+
+    thread_id = f"test-thread-{uuid.uuid4().hex}"
+    graph = build_graph(InMemorySaver())
+    config = {"configurable": {"thread_id": thread_id}}
+    result = asyncio.run(graph.ainvoke(initial_state | {"session_id": thread_id, "turn_id": "turn-1"}, config=config))
+    return result, config, graph, search_spy
+
+
+def test_declining_the_document_offer_never_touches_the_document_content(mocker):
+    _mock_docling(mocker)
+
+    result, config, graph, _search_spy = _run_graph_with_failing_search(
+        mocker, {"prompt": "", "gemini_only": True, "attachment": _attachment()}
+    )
+    assert "__interrupt__" in result
+
+    declined = asyncio.run(graph.ainvoke(Command(resume="decline"), config=config))
+
+    assert "intent" not in declined  # never routed toward a doc_only-style answer
+    assert declined["retrieved_chunks"] == []
+
+
+def test_accepting_the_document_offer_routes_through_the_same_doc_only_answer_path(mocker):
+    """DPR §20.6/v11: "use_document" resumes into exactly the shape a
+    confident doc_only classification (or the ambiguous-ask's
+    "document_only" choice) already produces -- attachment_chunk_embed_retrieve_node,
+    the same node, not a second document-answering implementation.
+    """
+    _mock_docling(mocker)
+    _mock_intent(mocker, "web_only")
+
+    result, config, graph, search_spy = _run_graph_with_failing_search(
+        mocker, {"prompt": "What is the notice period?", "gemini_only": True, "attachment": _attachment()}
+    )
+    assert "__interrupt__" in result
+    search_spy.reset_mock()
+
+    accepted = asyncio.run(graph.ainvoke(Command(resume="use_document"), config=config))
+
+    search_spy.assert_not_called()  # no second search attempt on acceptance
+    assert accepted["intent"] == "doc_only"
+    # The real, already-failed search status must survive -- NOT overwritten
+    # to "skipped_doc_only" (that label would misrepresent what happened:
+    # a search WAS attempted and failed, the user just chose the document
+    # afterward).
+    assert accepted["web_search_status"] == "failed"
+    assert accepted["retrieved_chunks"][0].url == "attachment://report.pdf"
+    assert accepted["answer"]
+
+
+def test_invalid_document_offer_choice_raises_instead_of_silently_defaulting(mocker):
+    import pytest
+
+    _mock_docling(mocker)
+
+    result, config, graph, _search_spy = _run_graph_with_failing_search(
+        mocker, {"prompt": "", "gemini_only": True, "attachment": _attachment()}
+    )
+    assert "__interrupt__" in result
+
+    with pytest.raises(ValueError, match="invalid search-failure document-offer choice"):
+        asyncio.run(graph.ainvoke(Command(resume="web_search"), config=config))  # D's choice, not F's
 
 
 # --- regression: a non-attachment turn is still completely unaffected ----------------------

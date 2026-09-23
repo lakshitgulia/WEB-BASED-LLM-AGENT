@@ -92,20 +92,25 @@ async def chat_attachment(
 
 @app.post("/chat/resume", response_model=ChatResponse)
 async def chat_resume(request: ChatResumeRequest) -> ChatResponse:
-    """DPR §20.6/v11, Phase 9 Workstream D — resumes a turn that POST
-    /chat/attachment paused on ambiguous intent (see
-    ChatResponse.awaiting_choice), continuing that SAME turn rather than
-    starting a new one. `choice` is restricted to exactly two literal
-    values by ChatResumeRequest itself (never "both", never free text) — an
-    invalid value never reaches this body at all, it's rejected with a 422
-    by FastAPI/Pydantic first.
+    """DPR §20.6/v11, Phase 9 Workstreams D and F — resumes a turn that POST
+    /chat/attachment paused on either of this phase's two binary asks (see
+    ChatResponse.awaiting_choice): D's ambiguous-intent ask
+    (app/graph/nodes.py::ask_web_or_doc_node) or F's search-failure
+    document-fallback offer (report_search_failure_node). Continues that
+    SAME turn rather than starting a new one, regardless of which pause
+    point it's resuming. `choice` is restricted to exactly four literal
+    values across both pause points by ChatResumeRequest itself (never
+    "both", never free text) — whichever node is actually paused further
+    validates the value is one of *its own* two choices (see each node's
+    own ValueError), so a value meant for the other pause point is still
+    rejected, just one layer in.
     """
     try:
         return await run_resume_chat_turn(request.session_id, request.choice)
     except NoPendingAmbiguousChoice as exc:
         raise HTTPException(
             status_code=404,
-            detail=f"No pending ambiguous-intent choice for session_id={str(exc)!r}",
+            detail=f"No pending choice for session_id={str(exc)!r}",
         ) from exc
 
 

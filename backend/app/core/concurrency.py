@@ -7,15 +7,20 @@ from app.config import get_settings
 from app.graph.pipeline import get_graph, run
 from app.graph.state import AttachmentInput
 from app.memory import chat_log
-from app.schemas import AmbiguousChoicePrompt, ChatRequest, ChatResponse, consulted_sources
+from app.schemas import ChatChoicePrompt, ChatRequest, ChatResponse, consulted_sources
 
 
 class NoPendingAmbiguousChoice(Exception):
     """Raised by run_resume_chat_turn when session_id names a thread that is
-    not currently paused on DPR §20.6/v11's ambiguous-intent ask (see
-    app/graph/nodes.py::ask_web_or_doc_node) — an unknown session_id, an
+    not currently paused on either of this phase's two binary asks — DPR
+    §20.6/v11's ambiguous-intent ask (app/graph/nodes.py::ask_web_or_doc_node)
+    or DPR §20.6's search-failure document-fallback offer
+    (report_search_failure_node) — an unknown session_id, an
     already-completed turn, or a turn that was never paused at all. Mapped
-    to HTTP 404 by app/main.py's POST /chat/resume.
+    to HTTP 404 by app/main.py's POST /chat/resume. Name kept as-is (not
+    "NoPendingChoice") since it was already established by Workstream D
+    before Workstream F added its own pause point — still accurate, just
+    no longer describing the only kind of pending choice.
 
     This check exists because LangGraph's own Command(resume=...) semantics
     are NOT an error on their own for either case (live-verified, not
@@ -27,18 +32,21 @@ class NoPendingAmbiguousChoice(Exception):
     """
 
 
-def _ambiguous_choice_prompt(result: dict) -> AmbiguousChoicePrompt | None:
+def _ambiguous_choice_prompt(result: dict) -> ChatChoicePrompt | None:
     """None on a normal completed graph result. Set when the graph paused
-    mid-turn on interrupt() (DPR §20.6/v11's ask_web_or_doc_node) — LangGraph
-    surfaces this as a '__interrupt__' key in the dict graph.ainvoke()
-    returns, alongside whatever state earlier nodes already produced this
-    turn (live-verified directly against this project's installed
-    langgraph, not assumed — see tests/test_ask_web_or_doc_node.py).
+    mid-turn on interrupt() — either DPR §20.6/v11's ask_web_or_doc_node or
+    §20.6's report_search_failure_node, both of which produce the same
+    {"question": ..., "options": [...]} interrupt-value shape (see
+    ChatChoicePrompt) — LangGraph surfaces this as a '__interrupt__' key in
+    the dict graph.ainvoke() returns, alongside whatever state earlier
+    nodes already produced this turn (live-verified directly against this
+    project's installed langgraph, not assumed — see
+    tests/test_ask_web_or_doc_node.py / tests/test_pipeline_integration.py).
     """
     interrupts = result.get("__interrupt__")
     if not interrupts:
         return None
-    return AmbiguousChoicePrompt(**interrupts[0].value)
+    return ChatChoicePrompt(**interrupts[0].value)
 
 
 def begin_turn(request: ChatRequest) -> tuple[str, str, bool]:

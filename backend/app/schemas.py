@@ -69,34 +69,51 @@ class IntentClassification(BaseModel):
 AMBIGUOUS_INTENT_QUESTION = "Would you like me to search the web, or should I answer using only your uploaded document?"
 AMBIGUOUS_INTENT_CHOICES: tuple[str, str] = ("web_search", "document_only")
 
+# Phase 9 Workstream F (DPR §20.6): the second, distinct pause point --
+# reached only after a REAL web-search failure on an attachment turn (never
+# automatic, never silent). A different question from the ambiguous-intent
+# one above (there is no "search the web" option here -- the web search
+# already failed), so its own literal choices, not reused across the two.
+SEARCH_FAILURE_DOCUMENT_OFFER_QUESTION = (
+    "I wasn't able to search the web for this right now — the search service isn't responding. "
+    "Would you like me to answer using your uploaded document instead?"
+)
+SEARCH_FAILURE_DOCUMENT_OFFER_CHOICES: tuple[str, str] = ("use_document", "decline")
 
-class AmbiguousChoicePrompt(BaseModel):
-    """What ChatResponse.awaiting_choice carries when a turn has paused on
-    DPR §20.6/v11's ambiguous-intent ask (see
-    app/graph/nodes.py::ask_web_or_doc_node). `options` always holds exactly
-    AMBIGUOUS_INTENT_CHOICES, in this order -- never "both", never a third
-    free-text option. The frontend sends one of `options` back verbatim as
-    POST /chat/resume's ChatResumeRequest.choice.
+
+class ChatChoicePrompt(BaseModel):
+    """What ChatResponse.awaiting_choice carries when a turn has paused,
+    waiting on the user's answer to a binary question -- one shared shape
+    for BOTH of this phase's pause points: DPR §20.6/v11's ambiguous-intent
+    ask (app/graph/nodes.py::ask_web_or_doc_node, AMBIGUOUS_INTENT_CHOICES)
+    and DPR §20.6's search-failure document-fallback offer
+    (report_search_failure_node, SEARCH_FAILURE_DOCUMENT_OFFER_CHOICES).
+    `options` always holds exactly the two values for whichever question is
+    actually pending -- never a third, open-ended option in either case.
+    The frontend sends one of `options` back verbatim as POST
+    /chat/resume's ChatResumeRequest.choice.
     """
 
-    question: str = AMBIGUOUS_INTENT_QUESTION
-    options: list[Literal["web_search", "document_only"]] = Field(
-        default_factory=lambda: list(AMBIGUOUS_INTENT_CHOICES)
-    )
+    question: str
+    options: list[Literal["web_search", "document_only", "use_document", "decline"]]
 
 
 class ChatResumeRequest(BaseModel):
-    """POST /chat/resume's request body (Phase 9 Workstream D, DPR
+    """POST /chat/resume's request body (Phase 9 Workstreams D and F, DPR
     §20.6/v11). `session_id` identifies the paused turn -- it is the same
     session_id ChatResponse returned when the turn paused, and doubles as
     the graph checkpointer's thread_id (see app/graph/pipeline.py::run).
-    `choice` is restricted to exactly the two AMBIGUOUS_INTENT_CHOICES
-    values; Pydantic's Literal rejects anything else -- including "both" or
-    free text -- with a 422 before it ever reaches the graph.
+    `choice` is restricted to exactly the four literal values this phase's
+    two pause points use between them; Pydantic's Literal rejects anything
+    else -- including "both" or free text -- with a 422 before it ever
+    reaches the graph. Whichever node is actually paused validates that the
+    resumed value is one of *its own* two choices (see
+    ask_web_or_doc_node/report_search_failure_node) -- this Literal alone
+    doesn't distinguish which pause point a value is meant for.
     """
 
     session_id: str
-    choice: Literal["web_search", "document_only"]
+    choice: Literal["web_search", "document_only", "use_document", "decline"]
 
 
 class StandaloneQuery(BaseModel):
@@ -122,15 +139,16 @@ class ChatResponse(BaseModel):
     # (the backward-compatible default) on /chat, /chat/stream, and
     # /chat/batch, which never touch an attachment.
     ingested_via: str | None = None
-    # Phase 9 Workstream D (DPR §20.6/v11): set INSTEAD of a normal answer
-    # when this turn paused on ambiguous intent, awaiting the user's binary
-    # choice via POST /chat/resume -- `answer`/`citations`/`sources_consulted`
-    # are empty placeholders on a paused response, not a real (possibly
-    # guessed) answer. None (the backward-compatible default) on every
-    # normal completed turn, including every /chat, /chat/stream, and
-    # /chat/batch response, and a completed (non-paused) /chat/attachment
-    # or /chat/resume response.
-    awaiting_choice: AmbiguousChoicePrompt | None = None
+    # Phase 9 Workstreams D and F (DPR §20.6/v11): set INSTEAD of a normal
+    # answer when this turn paused on either of this phase's two binary
+    # asks -- ambiguous intent (D) or a search-failure document-fallback
+    # offer (F) -- awaiting the user's choice via POST /chat/resume.
+    # `answer`/`citations`/`sources_consulted` are empty placeholders on a
+    # paused response, not a real (possibly guessed) answer. None (the
+    # backward-compatible default) on every normal completed turn,
+    # including every /chat, /chat/stream, and /chat/batch response, and a
+    # completed (non-paused) /chat/attachment or /chat/resume response.
+    awaiting_choice: ChatChoicePrompt | None = None
 
 
 class ChatBatchRequest(BaseModel):

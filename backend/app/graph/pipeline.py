@@ -86,6 +86,21 @@ def _route_after_web_search(state: GraphState) -> str:
     return "report_search_failure" if state.get("web_search_status") == "failed" else "rank_filter"
 
 
+def _route_after_search_failure_ask(state: GraphState) -> str:
+    """Only evaluated after report_search_failure_node's interrupt() has
+    actually been resumed (the first, pausing call halts the graph run
+    entirely — this function is never reached for it, same as
+    _route_by_intent for ask_web_or_doc_node's first call). DPR §20.6,
+    Workstream F: "use_document" resumes with intent="doc_only" set,
+    routed into the same document-answer path a confident doc_only
+    classification uses; "decline" resumes with a plain answer already
+    set, routed straight to persist_turn — the turn is over either way,
+    with no generate_node/citation_assembly_node pass for the declined
+    case (there's nothing to generate from or cite).
+    """
+    return "attachment_chunk_embed_retrieve" if state.get("intent") == "doc_only" else "persist_turn"
+
+
 def _route_after_rank_filter(state: GraphState) -> str:
     """Only the "both" intent needs document chunks combined with the
     just-ranked web results (attachment_chunk_embed_retrieve_node) — every
@@ -134,7 +149,9 @@ def build_graph(checkpointer):
     graph.add_conditional_edges(
         "rank_filter", _route_after_rank_filter, ["attachment_chunk_embed_retrieve", "chunk_embed_retrieve"]
     )
-    graph.add_edge("report_search_failure", "persist_turn")
+    graph.add_conditional_edges(
+        "report_search_failure", _route_after_search_failure_ask, ["attachment_chunk_embed_retrieve", "persist_turn"]
+    )
     graph.add_edge("attachment_chunk_embed_retrieve", "generate")
     graph.add_edge("keyword_extraction", "web_search")
     graph.add_edge("chunk_embed_retrieve", "generate")
