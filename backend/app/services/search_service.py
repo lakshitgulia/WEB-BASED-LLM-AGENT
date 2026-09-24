@@ -9,6 +9,33 @@ MAX_RESULTS = 10
 SEARCH_DEPTH = "advanced"
 INCLUDE_RAW_CONTENT = "markdown"
 
+# Phrases that signal a query wants the current, ongoing state of a
+# fast-moving story, not just general information about a topic. A real bug
+# found live: "latest Russia war updates" returned a genuinely year-stale
+# source, because nothing ever told Tavily to prefer recent content -- the
+# call carried no time bound at all. Deliberately excludes "latest" and
+# "current"/"currently", and any bare date-pattern matching: both fire on
+# non-time-sensitive prompts already in the eval baseline ("latest
+# advancements in solid-state EV batteries", "current state of nuclear
+# fusion energy research", "What caused the 2008 financial crisis?"), where
+# a tight recency window would exclude perfectly good older material
+# instead of fixing anything.
+_TIME_SENSITIVE_PHRASES = (
+    "today", "this week", "this month", "right now", "breaking",
+    "ongoing", "update", "updates", "live",
+)
+# Tavily's own field docs recommend a wider window for less-popular/niche
+# topics; "month" still excludes a year-stale article while giving a
+# slower-moving story room to have real, useful sources.
+RECENCY_TIME_RANGE = "month"
+
+
+def is_time_sensitive(query: str) -> bool:
+    """True if `query` reads like it wants an ongoing story's current state
+    rather than general information about its topic (see `search()`)."""
+    lowered = query.lower()
+    return any(phrase in lowered for phrase in _TIME_SENSITIVE_PHRASES)
+
 
 class SearchServiceError(Exception):
     """Raised when the web search call fails, or Tavily reports an error payload."""
@@ -38,8 +65,8 @@ def _build_search_tool():
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=10),
 )
-def _invoke(tool, query: str) -> dict:
-    return tool.invoke({"query": query})
+def _invoke(tool, invoke_args: dict) -> dict:
+    return tool.invoke(invoke_args)
 
 
 def search(query: str, tool=None, redis_client=None) -> list[SearchResult]:
@@ -58,7 +85,10 @@ def search(query: str, tool=None, redis_client=None) -> list[SearchResult]:
         return [SearchResult(**item) for item in cached]
 
     tool = tool or _build_search_tool()
-    raw = _invoke(tool, query)
+    invoke_args = {"query": query}
+    if is_time_sensitive(query):
+        invoke_args["time_range"] = RECENCY_TIME_RANGE
+    raw = _invoke(tool, invoke_args)
 
     if isinstance(raw, dict) and "error" in raw:
         raise SearchServiceError(str(raw["error"]))
