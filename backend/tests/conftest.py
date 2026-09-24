@@ -104,12 +104,12 @@ class FakeRedis:
         self._strings[name] = str(value)
         return True
 
-    def incr(self, name):
-        self._strings[name] = str(int(self._strings.get(name, 0)) + 1)
+    def incr(self, name, amount=1):
+        self._strings[name] = str(int(self._strings.get(name, 0)) + amount)
         return int(self._strings[name])
 
-    def decr(self, name):
-        self._strings[name] = str(int(self._strings.get(name, 0)) - 1)
+    def decr(self, name, amount=1):
+        self._strings[name] = str(int(self._strings.get(name, 0)) - amount)
         return int(self._strings[name])
 
 

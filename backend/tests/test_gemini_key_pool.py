@@ -11,10 +11,12 @@ from app.config import Settings
 from app.core.rate_limiter import DailyQuotaExceeded, daily_remaining, mark_daily_exhausted
 from app.core.retry import gemini_retry
 from app.services import embedding_service, llm_client
-from app.services.gemini_key_pool import GeminiKeyPool, Served, get_key_pool
+from app.services.gemini_key_pool import GeminiKeyPool, Served, get_embedding_key_pool, get_key_pool
 from tests.test_daily_quota import DAILY_429, PER_MINUTE_429, _quota_error
 
 LIMIT = 2
+EMBED_LIMIT = 5
+EMBED_DAILY_429 = "EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier"  # the real quotaId, 2026-09-24
 
 
 class _Api:
@@ -250,14 +252,6 @@ def test_ensure_capacity_refuses_only_when_no_key_has_budget_left(pool):
         pool.ensure_capacity()
 
 
-def test_active_key_is_the_one_the_next_call_would_use(pool):
-    assert pool.active_key() == "primary-key"
-    mark_daily_exhausted("generation:key-1", LIMIT)
-    assert pool.active_key() == "secondary-key"
-    mark_daily_exhausted("generation:key-2", LIMIT)
-    assert pool.active_key() == "primary-key"  # all spent: the caller is refused elsewhere anyway
-
-
 # --- construction and secrecy -----------------------------------------------------------------
 
 
@@ -325,7 +319,10 @@ def test_settings_expose_the_keys_primary_first_and_skip_blanks():
 
 @pytest.fixture
 def two_keys(mocker):
-    settings = Settings(_env_file=None, GOOGLE_API_KEY="primary-key", GEMINI_API_KEY_2="secondary-key", GENERATION_QUOTA_PER_DAY=LIMIT)
+    settings = Settings(
+        _env_file=None, GOOGLE_API_KEY="primary-key", GEMINI_API_KEY_2="secondary-key",
+        GENERATION_QUOTA_PER_DAY=LIMIT, EMBED_QUOTA_PER_DAY=EMBED_LIMIT,
+    )
     mocker.patch("app.services.gemini_key_pool.get_settings", return_value=settings)
     mocker.patch("app.services.llm_client.get_settings", return_value=settings)
 
@@ -422,18 +419,123 @@ def test_web_search_does_not_refuse_early_for_real_gateway_enabled_traffic(mocke
     search.assert_called_once()
 
 
-def test_embeddings_take_their_key_from_the_pool(mocker, two_keys):
-    embeddings = mocker.patch("app.services.embedding_service.GoogleGenerativeAIEmbeddings")
+# --- embeddings: their own per-key, per-text daily budget -------------------------------
+# Found live 2026-09-24: embeddings always used the generation pool's active
+# key, uncounted, so one project's 1,000-texts/day embed cap ran dry with no
+# move to another key -- and the retry layer treated the spent 429 as
+# retryable (its RetryInfo said 59s) instead of failing.
 
-    embedding_service._build_embeddings(1)
-    assert embeddings.call_args.kwargs["google_api_key"] == "primary-key"
 
+def _fake_embeddings(mocker, behaviour: dict):
+    """Patch GoogleGenerativeAIEmbeddings so a client built for a key embeds
+    as `behaviour[key]` says (an exception to raise, or anything else to
+    succeed). Returns the (api_key, text_count) of every embed call made.
+    """
+    calls = []
+
+    class _Client:
+        def __init__(self, *, google_api_key, **_kwargs):
+            self._key = google_api_key
+
+        def _embed(self, count):
+            calls.append((self._key, count))
+            outcome = behaviour[self._key]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return [[0.1, 0.2, 0.3]] * count
+
+        def embed_documents(self, texts):
+            return self._embed(len(texts))
+
+        def embed_query(self, _text):
+            return self._embed(1)[0]
+
+    mocker.patch("app.services.embedding_service.GoogleGenerativeAIEmbeddings", _Client)
+    return calls
+
+
+def test_a_daily_embed_429_on_the_primary_moves_the_same_call_to_the_next_key(mocker, two_keys):
+    calls = _fake_embeddings(mocker, {"primary-key": _quota_error(EMBED_DAILY_429), "secondary-key": "ok"})
+
+    vectors = embedding_service._build_embeddings(3).embed_documents(["a", "b", "c"])
+
+    assert len(vectors) == 3
+    assert calls == [("primary-key", 3), ("secondary-key", 3)]
+    assert daily_remaining("embedding:key-1", EMBED_LIMIT) == 0  # Google's word trusted over our counter
+    assert daily_remaining("embedding:key-2", EMBED_LIMIT) == EMBED_LIMIT - 3
+
+
+def test_a_known_spent_embedding_key_is_skipped_without_touching_the_api(mocker, two_keys):
+    calls = _fake_embeddings(mocker, {"primary-key": "ok", "secondary-key": "ok"})
+    mark_daily_exhausted("embedding:key-1", EMBED_LIMIT)
+
+    embedding_service._build_embeddings(1).embed_query("q")
+
+    assert calls == [("secondary-key", 1)]
+
+
+def test_embeddings_are_charged_per_text_and_a_key_without_room_for_the_whole_batch_is_skipped(mocker, two_keys):
+    calls = _fake_embeddings(mocker, {"primary-key": "ok", "secondary-key": "ok"})
+    embeddings = embedding_service._build_embeddings(3)
+
+    embeddings.embed_documents(["a", "b", "c"])  # key-1: 3 of 5 used
+    embeddings.embed_documents(["d", "e", "f"])  # 2 left on key-1 is not room for 3
+
+    assert calls == [("primary-key", 3), ("secondary-key", 3)]
+    assert daily_remaining("embedding:key-1", EMBED_LIMIT) == 2  # the refused batch left no partial charge
+
+
+def test_embedding_and_generation_budgets_are_independent(mocker, two_keys):
+    calls = _fake_embeddings(mocker, {"primary-key": "ok", "secondary-key": "ok"})
     mark_daily_exhausted("generation:key-1", LIMIT)
-    embedding_service._build_embeddings(1)
-    assert embeddings.call_args.kwargs["google_api_key"] == "secondary-key"
+
+    embedding_service._build_embeddings(1).embed_query("q")
+    assert calls == [("primary-key", 1)]  # a spent GENERATION budget doesn't move embeddings
+
+    mark_daily_exhausted("embedding:key-2", EMBED_LIMIT)
+    assert get_key_pool().remaining() == LIMIT  # ...and a spent EMBEDDING budget doesn't touch generation
+
+
+def test_when_every_key_is_spent_embedding_fails_fast_with_a_plain_error_and_details_in_the_log(mocker, two_keys, caplog):
+    calls = _fake_embeddings(mocker, {"primary-key": _quota_error(EMBED_DAILY_429), "secondary-key": _quota_error(EMBED_DAILY_429)})
+
+    with caplog.at_level(logging.WARNING, logger="app.services.gemini_key_pool"):
+        with pytest.raises(DailyQuotaExceeded) as excinfo:
+            embedding_service._build_embeddings(2).embed_documents(["a", "b"])
+
+    assert calls == [("primary-key", 2), ("secondary-key", 2)]  # one attempt per key, nothing more
+    message = excinfo.value.user_message
+    assert message.startswith("The search service has reached its daily limit. Please try again after it resets in about ")
+    assert "embed" not in message.lower() and str(2 * EMBED_LIMIT) not in message and "key" not in message
+
+    log = caplog.text  # the detail lives server-side only
+    assert "key-1" in log and "key-2" in log and EMBED_DAILY_429 in log
+    assert f"2 keys x {EMBED_LIMIT} = {2 * EMBED_LIMIT} per day" in log
+
+
+def test_a_turn_whose_embeddings_are_spent_everywhere_fails_without_any_retry_wait(mocker, two_keys):
+    """End to end through embed_and_retrieve: the retry layer around
+    add_documents must not sleep on a spent day -- the old behaviour waited
+    the 429's claimed ~59s, up to twice, before failing anyway."""
+    import chromadb
+
+    from app.services.search_service import SearchResult
+
+    calls = _fake_embeddings(mocker, {"primary-key": _quota_error(EMBED_DAILY_429), "secondary-key": _quota_error(EMBED_DAILY_429)})
+    sleep = mocker.patch.object(embedding_service._add_documents_with_retry.retry, "sleep")
+    results = [SearchResult(title="A", url="https://a.example", content="Solar panels in the cold. " * 20)]
+
+    with pytest.raises(DailyQuotaExceeded):
+        embedding_service.embed_and_retrieve("solar?", results, client=chromadb.EphemeralClient())
+
+    sleep.assert_not_called()
+    assert [key for key, _ in calls] == ["primary-key", "secondary-key"]
+
+
+def test_get_embedding_key_pool_is_built_from_settings(two_keys):
+    assert get_embedding_key_pool().capacity == 2 * EMBED_LIMIT
 
 
 def test_get_key_pool_is_built_from_settings(two_keys):
     pool = get_key_pool()
     assert pool.capacity == 2 * LIMIT
-    assert pool.active_key() == "primary-key"

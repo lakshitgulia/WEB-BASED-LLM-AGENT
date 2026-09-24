@@ -131,6 +131,11 @@ class Settings(BaseSettings):
     # Real, observed Gemini free-tier limit for embed_content — confirmed
     # firsthand via repeated 429s this project ("limit: 100... FreeTier").
     EMBED_QUOTA_PER_MINUTE: int = 100
+    # Per key (Google Cloud project), counted per embedded TEXT — Google's own
+    # 429 body on 2026-09-24 named quotaId
+    # "EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier" with
+    # quotaValue 1000. Tracked by gemini_key_pool.get_embedding_key_pool.
+    EMBED_QUOTA_PER_DAY: int = 1000
 
     # generateContent budget PER DAY, per Google Cloud project, per model —
     # i.e. PER KEY: app/services/gemini_key_pool.py counts each key against

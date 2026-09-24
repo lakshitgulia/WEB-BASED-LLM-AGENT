@@ -13,7 +13,6 @@ Interface (deliberately small — this is the seam Phase 8's gateway plugs into)
     served.value        # whatever the callable returned
     served.key_label    # which key served it: "key-1", "key-2" — never the key
 
-    pool.active_key()        # the key the next call would use (uncounted uses, e.g. embeddings)
     pool.remaining()         # calls left today, summed across every key
     pool.capacity            # per-key daily limit x number of keys
     pool.ensure_capacity()   # raises DailyQuotaExceeded when no key has budget left
@@ -37,9 +36,15 @@ list, so reordering keys in .env mixes their counts until a real 429 re-syncs
 them. Two keys from the SAME project share one Google cap, which per-key
 counters cannot know — the second one's first call 429s and self-corrects.
 
-Scope: Gemini only, no other provider. Embeddings take their key from
-`active_key()` but are not fallback-protected or counted here (their limit is
-a separate, per-minute metric handled by core/rate_limiter.acquire_slot).
+Two pools share this class, with separate counters: generation
+(get_key_pool, "generation:key-N", one unit per request) and embeddings
+(get_embedding_key_pool, "embedding:key-N", one unit per embedded TEXT —
+`call(fn, cost=len(texts))` — since Google counts embed quota per text, and
+caps it at its own 1,000/day per project). A key spent for one is not spent
+for the other. Embeddings' separate per-minute limit is paced by
+core/rate_limiter.acquire_slot, not here.
+
+Scope: Gemini only, no other provider.
 """
 
 import logging
@@ -48,14 +53,15 @@ from typing import Callable, Generic, Sequence, TypeVar
 
 from app.config import get_settings
 from app.core import rate_limiter
-from app.core.retry import is_daily_quota_error
-from app.core.rate_limiter import DailyQuotaExceeded
+from app.core.retry import daily_quota_id
+from app.core.rate_limiter import EMBEDDING_LIMIT_MESSAGE, GENERATION_LIMIT_MESSAGE, DailyQuotaExceeded
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-_QUOTA_NAME = "generation"
+_GENERATION_QUOTA = "generation"
+_EMBEDDING_QUOTA = "embedding"
 
 
 @dataclass(frozen=True)
@@ -65,22 +71,30 @@ class Served(Generic[T]):
 
 
 class GeminiKeyPool:
-    def __init__(self, keys: Sequence[str], per_key_daily_limit: int):
+    def __init__(
+        self,
+        keys: Sequence[str],
+        per_key_daily_limit: int,
+        quota_name: str = _GENERATION_QUOTA,
+        message_template: str = GENERATION_LIMIT_MESSAGE,
+    ):
         unique = list(dict.fromkeys(k for k in keys if k))  # drop blanks and accidental duplicates, keep order
         if not unique:
             raise RuntimeError("No Gemini API key configured: set GOOGLE_API_KEY (and optionally GEMINI_API_KEY_2, GEMINI_API_KEY_3, ...).")
         self._keys = [(f"key-{i}", key) for i, key in enumerate(unique, start=1)]
         self._limit = per_key_daily_limit
+        self._quota_name = quota_name
+        self._message_template = message_template  # what the user is told when every key is spent
 
     def __repr__(self) -> str:  # labels only — a repr must never carry key material into a log
-        return f"GeminiKeyPool(keys={[label for label, _ in self._keys]}, per_key_daily_limit={self._limit})"
+        return f"GeminiKeyPool({self._quota_name}, keys={[label for label, _ in self._keys]}, per_key_daily_limit={self._limit})"
 
     @property
     def capacity(self) -> int:
         return self._limit * len(self._keys)
 
     def _counter(self, label: str) -> str:
-        return f"{_QUOTA_NAME}:{label}"
+        return f"{self._quota_name}:{label}"
 
     def _remaining(self, label: str) -> int:
         return rate_limiter.daily_remaining(self._counter(label), self._limit)
@@ -88,35 +102,40 @@ class GeminiKeyPool:
     def remaining(self) -> int:
         return sum(self._remaining(label) for label, _ in self._keys)
 
-    def active_key(self) -> str:
-        """The key the next call would be served by: the first with budget
-        left, or the primary when every key is spent (the caller will then be
-        refused by `call`/`ensure_capacity` anyway).
-        """
-        for label, key in self._keys:
-            if self._remaining(label) > 0:
-                return key
-        return self._keys[0][1]
-
     def ensure_capacity(self) -> None:
         if self.remaining() <= 0:
-            raise DailyQuotaExceeded.until_reset(_QUOTA_NAME, self.capacity)
+            raise self._spent()
 
-    def call(self, fn: Callable[[str], T]) -> Served[T]:
+    def call(self, fn: Callable[[str], T], cost: int = 1) -> Served[T]:
+        """`cost` units are charged to the key that takes the call; a key
+        without room for all of them is skipped, not partly used.
+        """
         for label, key in self._keys:
             counter = self._counter(label)
             try:
-                rate_limiter.consume_daily(counter, self._limit)
+                rate_limiter.consume_daily(counter, self._limit, cost=cost)
             except DailyQuotaExceeded:
                 continue  # known spent locally — skip without touching the API
             try:
                 return Served(fn(key), label)
             except Exception as exc:
-                if not is_daily_quota_error(exc):
+                quota_id = daily_quota_id(exc)
+                if quota_id is None:
                     raise
                 rate_limiter.mark_daily_exhausted(counter, self._limit)
-                logger.warning("Gemini %s reports its daily quota spent; trying the next key, if any.", label)
-        raise DailyQuotaExceeded.until_reset(_QUOTA_NAME, self.capacity)
+                logger.warning(
+                    "Gemini %s reports its daily %s quota spent (quotaId %s); trying the next key, if any.",
+                    label, self._quota_name, quota_id,
+                )
+        raise self._spent()
+
+    def _spent(self) -> DailyQuotaExceeded:
+        logger.error(
+            "Every key's daily %s budget is spent: %s keys x %s = %s per day; remaining by key: %s.",
+            self._quota_name, len(self._keys), self._limit, self.capacity,
+            {label: self._remaining(label) for label, _ in self._keys},
+        )
+        return DailyQuotaExceeded.until_reset(self._quota_name, self.capacity, self._message_template)
 
 
 def get_key_pool() -> GeminiKeyPool:
@@ -125,3 +144,14 @@ def get_key_pool() -> GeminiKeyPool:
     """
     settings = get_settings()
     return GeminiKeyPool(settings.gemini_api_keys, settings.GENERATION_QUOTA_PER_DAY)
+
+
+def get_embedding_key_pool() -> GeminiKeyPool:
+    """The same keys, with their own per-text daily embedding counters."""
+    settings = get_settings()
+    return GeminiKeyPool(
+        settings.gemini_api_keys,
+        settings.EMBED_QUOTA_PER_DAY,
+        quota_name=_EMBEDDING_QUOTA,
+        message_template=EMBEDDING_LIMIT_MESSAGE,
+    )

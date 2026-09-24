@@ -68,6 +68,15 @@ def acquire_slot(
         sleep_fn(max(wait_for, 0.05))
 
 
+# What the user is told when a daily budget is spent ({limit}, {wait} filled in).
+GENERATION_LIMIT_MESSAGE = (
+    "The daily limit for AI answers has been reached ({limit} per day on the free tier). "
+    "It resets at midnight Pacific Time — about {wait} from now."
+)
+# Deliberately plain: key, quota ID and counts go to the server log only.
+EMBEDDING_LIMIT_MESSAGE = "The search service has reached its daily limit. Please try again after it resets in about {wait}."
+
+
 class DailyQuotaExceeded(Exception):
     """A per-day quota (e.g. Gemini free tier's 20 generateContent calls/day
     per project) is used up. Raised instead of blocking like acquire_slot:
@@ -76,22 +85,19 @@ class DailyQuotaExceeded(Exception):
     core/retry.py never retries it.
     """
 
-    def __init__(self, name: str, limit: int, resets_in_seconds: float):
+    def __init__(self, name: str, limit: int, resets_in_seconds: float, message_template: str = GENERATION_LIMIT_MESSAGE):
         self.name = name
         self.limit = limit
         self.resets_in_seconds = resets_in_seconds
         hours, minutes = divmod(int(resets_in_seconds // 60) + 1, 60)
         wait = f"{hours}h {minutes}m" if hours else f"{minutes}m"
-        self.user_message = (
-            f"The daily limit for AI answers has been reached ({limit} per day on the free tier). "
-            f"It resets at midnight Pacific Time — about {wait} from now."
-        )
+        self.user_message = message_template.format(limit=limit, wait=wait)
         super().__init__(self.user_message)
 
     @classmethod
-    def until_reset(cls, name: str, limit: int) -> "DailyQuotaExceeded":
+    def until_reset(cls, name: str, limit: int, message_template: str = GENERATION_LIMIT_MESSAGE) -> "DailyQuotaExceeded":
         """The error for a budget that is spent RIGHT NOW."""
-        return cls(name, limit, seconds_until_daily_reset())
+        return cls(name, limit, seconds_until_daily_reset(), message_template)
 
 
 def _daily_key(name: str, now: datetime) -> str:
@@ -114,16 +120,17 @@ def daily_remaining(name: str, limit: int, redis_client=None, now_fn=time.time) 
     return max(limit - used, 0)
 
 
-def consume_daily(name: str, limit: int, redis_client=None, now_fn=time.time) -> None:
-    """Count one call against today's (Pacific-time) budget, or raise
-    DailyQuotaExceeded if it's already spent. Counted per REQUEST, so a
-    retried call costs another unit, matching what the provider bills.
+def consume_daily(name: str, limit: int, redis_client=None, now_fn=time.time, cost: int = 1) -> None:
+    """Count `cost` units against today's (Pacific-time) budget, or raise
+    DailyQuotaExceeded if they don't all fit. Generation counts one per
+    REQUEST (a retried call costs another unit, matching what the provider
+    bills); embeddings count one per embedded TEXT, as Google does.
     """
     client = redis_client or get_redis_client()
     now = _pacific_now(now_fn)
     key = _daily_key(name, now)
-    if client.incr(key) > limit:
-        client.decr(key)  # don't let refused calls push the counter past the limit
+    if client.incr(key, cost) > limit:
+        client.decr(key, cost)  # don't let refused calls push the counter past the limit
         raise DailyQuotaExceeded(name, limit, seconds_until_daily_reset(now_fn))
     client.expire(key, 2 * 24 * 3600)
 

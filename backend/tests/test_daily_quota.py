@@ -9,8 +9,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core.rate_limiter import DailyQuotaExceeded, consume_daily, daily_remaining, mark_daily_exhausted
-from app.core.retry import is_daily_quota_error
+from app.core.rate_limiter import EMBEDDING_LIMIT_MESSAGE, DailyQuotaExceeded, consume_daily, daily_remaining, mark_daily_exhausted
+from app.core.retry import gemini_retry, is_daily_quota_error
 from app.main import app
 from tests.test_retry import FakeClientError
 
@@ -119,6 +119,69 @@ def test_a_per_minute_429_or_any_other_error_is_not_a_daily_quota_error():
     assert is_daily_quota_error(_quota_error(PER_MINUTE_429)) is False
     assert is_daily_quota_error(ConnectionError("blip")) is False
     assert is_daily_quota_error(ValueError("bug")) is False
+
+
+# --- a per-day 429 fails fast; nothing retries it --------------------------------
+# Its RetryInfo claims seconds (59s on the real embedding one, 2026-09-24) but
+# the real wait is until midnight Pacific -- retrying only stalls the turn.
+
+
+def test_gemini_retry_never_retries_a_daily_quota_429(mocker):
+    from langchain_google_genai._common import GoogleGenerativeAIError
+
+    attempts = {"n": 0}
+
+    @gemini_retry
+    def spent():
+        attempts["n"] += 1
+        raise _quota_error("EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier")
+
+    sleep = mocker.patch.object(spent.retry, "sleep")
+
+    with pytest.raises(GoogleGenerativeAIError):
+        spent()
+
+    assert attempts["n"] == 1
+    sleep.assert_not_called()
+
+
+def test_gemini_retry_still_retries_a_per_minute_429(mocker):
+    """The daily exclusion is targeted: a per-minute 429 does clear in
+    seconds, so it keeps waiting the server's retryDelay and retrying."""
+    attempts = {"n": 0}
+
+    @gemini_retry
+    def briefly_limited():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _quota_error(PER_MINUTE_429)
+        return "ok"
+
+    sleeps = []
+    mocker.patch.object(briefly_limited.retry, "sleep", side_effect=sleeps.append)
+
+    assert briefly_limited() == "ok"
+    assert sleeps == [25.0]
+
+
+# --- cost: one call can be charged several units (one per embedded text) ------------
+
+
+def test_consume_daily_charges_the_whole_cost_or_nothing(fake_redis):
+    now = lambda: _epoch(2026, 9, 19, 10)  # noqa: E731
+    consume_daily("embedding:key-1", 5, redis_client=fake_redis, now_fn=now, cost=3)
+    assert daily_remaining("embedding:key-1", 5, redis_client=fake_redis, now_fn=now) == 2
+
+    with pytest.raises(DailyQuotaExceeded):
+        consume_daily("embedding:key-1", 5, redis_client=fake_redis, now_fn=now, cost=3)
+
+    assert daily_remaining("embedding:key-1", 5, redis_client=fake_redis, now_fn=now) == 2  # refused: no partial charge
+
+
+def test_the_embedding_limit_message_is_plain_with_no_quota_internals():
+    error = DailyQuotaExceeded("embedding", 5000, 2 * 3600 - 60, message_template=EMBEDDING_LIMIT_MESSAGE)
+    assert error.user_message == "The search service has reached its daily limit. Please try again after it resets in about 2h 0m."
+    assert "5000" not in error.user_message and "embed" not in error.user_message.lower()
 
 
 # --- the route ------------------------------------------------------------------

@@ -5,12 +5,14 @@ from dataclasses import dataclass
 import chromadb
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from rank_bm25 import BM25Okapi
 
 from app.config import get_settings
 from app.core.retry import gemini_retry
+from app.services.gemini_key_pool import get_embedding_key_pool
 from app.services.search_service import SearchResult
 from app.services.text_utils import tokenize
 
@@ -34,7 +36,34 @@ class ChunkEmbedRetrieveResult:
     retrieved_chunks: list[RetrievedChunk]  # the top-k similarity hits for the query
 
 
-def _build_embeddings(text_count: int) -> GoogleGenerativeAIEmbeddings:
+class _PooledEmbeddings(Embeddings):
+    """Gemini embeddings whose key is chosen per call by the embedding key
+    pool, which charges each embedded text to that key's daily budget and,
+    on a real daily-quota 429, moves to the next key within the same call —
+    the embedding counterpart of llm_client._PooledStructuredLLM. Only when
+    every key is spent does it raise DailyQuotaExceeded, which nothing retries.
+    """
+
+    def __init__(self):
+        self._clients = {}  # api_key -> client, built lazily
+
+    def _client_for(self, api_key: str) -> GoogleGenerativeAIEmbeddings:
+        if api_key not in self._clients:
+            self._clients[api_key] = GoogleGenerativeAIEmbeddings(
+                model=EMBEDDING_MODEL,
+                google_api_key=api_key,
+                output_dimensionality=EMBEDDING_DIMENSIONS,
+            )
+        return self._clients[api_key]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return get_embedding_key_pool().call(lambda key: self._client_for(key).embed_documents(texts), cost=len(texts)).value
+
+    def embed_query(self, text: str) -> list[float]:
+        return get_embedding_key_pool().call(lambda key: self._client_for(key).embed_query(text)).value
+
+
+def _build_embeddings(text_count: int) -> Embeddings:
     """Rate-limited here, not in embed_and_retrieve: a caller that injects
     a fake `embeddings` for testing never reaches this function, so it
     never touches the quota gate either — no real quota is at risk then.
@@ -46,15 +75,10 @@ def _build_embeddings(text_count: int) -> GoogleGenerativeAIEmbeddings:
     straight through the limit.
     """
     from app.core import rate_limiter
-    from app.services.gemini_key_pool import get_key_pool
 
     settings = get_settings()
     rate_limiter.acquire_slot("embedding", settings.EMBED_QUOTA_PER_MINUTE, cost=text_count)
-    return GoogleGenerativeAIEmbeddings(
-        model=EMBEDDING_MODEL,
-        google_api_key=get_key_pool().active_key(),
-        output_dimensionality=EMBEDDING_DIMENSIONS,
-    )
+    return _PooledEmbeddings()
 
 
 _chroma_client_lock = threading.Lock()

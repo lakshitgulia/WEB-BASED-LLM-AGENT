@@ -42,19 +42,26 @@ def extract_retry_delay_seconds(error: BaseException) -> float | None:
     return None
 
 
-def is_daily_quota_error(error: BaseException) -> bool:
-    """True for a 429 whose QuotaFailure names a PER-DAY quota (e.g. quotaId
+def daily_quota_id(error: BaseException) -> str | None:
+    """The PER-DAY quotaId a 429's QuotaFailure names (e.g.
     "GenerateRequestsPerDayPerProjectPerModel-FreeTier", seen live on
-    2026-09-17). Retrying one is pointless — the wait is hours, not the
-    seconds its RetryInfo claims — so callers surface it instead.
+    2026-09-17), or None if it names none.
     """
-    return any(
-        "PerDay" in str(violation.get("quotaId", ""))
-        for item in _iter_error_detail_items(error)
-        if str(item.get("@type", "")).endswith("QuotaFailure")
-        for violation in item.get("violations", []) or []
-        if isinstance(violation, dict)
-    )
+    for item in _iter_error_detail_items(error):
+        if not str(item.get("@type", "")).endswith("QuotaFailure"):
+            continue
+        for violation in item.get("violations", []) or []:
+            if isinstance(violation, dict) and "PerDay" in str(violation.get("quotaId", "")):
+                return str(violation["quotaId"])
+    return None
+
+
+def is_daily_quota_error(error: BaseException) -> bool:
+    """True for a 429 naming a per-day quota. Retrying one is pointless — the
+    wait is hours, not the seconds its RetryInfo claims — so callers surface
+    it instead.
+    """
+    return daily_quota_id(error) is not None
 
 
 _MAX_ATTEMPTS = 3
@@ -96,6 +103,11 @@ def _is_retryable(error: BaseException) -> bool:
     # NOT retried before this fix, because it surfaced as GoogleAPIError,
     # which was never an instance of the previously-caught
     # GoogleGenerativeAIError.
+    if is_daily_quota_error(error):
+        # Its RetryInfo claims seconds (59s on a real embedding one,
+        # 2026-09-24) but the real wait is until midnight Pacific: retrying
+        # only stalls the turn before it fails anyway.
+        return False
     return isinstance(error, (ModelError, GoogleGenerativeAIError, ConnectionError, TimeoutError))
 
 
