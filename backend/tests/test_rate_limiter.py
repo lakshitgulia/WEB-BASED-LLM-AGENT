@@ -1,3 +1,5 @@
+import pytest
+
 from app.core.rate_limiter import acquire_slot
 
 
@@ -68,3 +70,50 @@ def test_acquire_slot_tracks_different_names_independently(fake_redis):
     acquire_slot("generation", limit=3, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep)
 
     assert clock.sleep_calls == []
+
+
+# --- cost: one call can consume several slots (e.g. one per text in an embedding batch) ---
+
+
+def test_a_multi_slot_cost_that_fits_does_not_wait(fake_redis):
+    clock = FakeClock()
+
+    acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=3)
+    acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=2)
+
+    assert clock.sleep_calls == []
+    assert fake_redis.zcard("quota:test-quota") == 5
+
+
+def test_a_multi_slot_cost_waits_until_enough_of_the_oldest_entries_age_out(fake_redis):
+    clock = FakeClock()
+    start = clock.now
+    acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=3)
+    clock.now = start + 10
+    acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=2)
+    clock.now = start + 20
+
+    # Full (5/5). Room for 3 more needs the 3 entries from `start` to expire,
+    # at start + 60 -- 40s from now. The 2 from start + 10 can stay.
+    acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=3)
+
+    assert clock.sleep_calls == [40]
+    assert fake_redis.zcard("quota:test-quota") == 5
+
+
+def test_a_follow_up_turn_waits_instead_of_blowing_through_the_real_embed_limit(fake_redis):
+    """The live failure: a 50-chunk turn (+1 query) then a quick follow-up of
+    the same size is 102 texts against Google's 100/minute -- the second
+    must now wait for the window rather than fire and 429."""
+    clock = FakeClock()
+
+    acquire_slot("embedding", limit=100, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=51)
+    clock.now += 5
+    acquire_slot("embedding", limit=100, window_seconds=60, redis_client=fake_redis, now_fn=clock.time, sleep_fn=clock.sleep, cost=51)
+
+    assert clock.sleep_calls == [55]
+
+
+def test_a_cost_larger_than_the_limit_raises_instead_of_waiting_forever(fake_redis):
+    with pytest.raises(ValueError, match="can never fit"):
+        acquire_slot("test-quota", limit=5, window_seconds=60, redis_client=fake_redis, cost=6)

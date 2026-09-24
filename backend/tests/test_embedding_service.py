@@ -215,3 +215,33 @@ def test_embed_and_retrieve_makes_one_batched_embedding_call_not_one_per_chunk()
     # exactly one call, not one call per chunk.
     assert len(result.chunks) <= 50
     assert spy.embed_documents_calls == [len(result.chunks)]
+
+
+# --- the embedding limiter charges one slot per embedded text, not per turn ---
+# Google counts the per-minute embed quota per TEXT (verified live 2026-09-24:
+# two single 60-text requests back to back 429'd on the second), so one slot
+# per turn let a quick follow-up blow straight through the limit.
+
+
+def test_embed_and_retrieve_charges_the_limiter_one_slot_per_chunk_plus_the_query(mocker):
+    client = chromadb.EphemeralClient()
+    build = mocker.patch("app.services.embedding_service._build_embeddings", return_value=DeterministicFakeEmbedding(size=32))
+    results = [
+        SearchResult(title=f"Article {i}", url=f"https://example.com/{i}", content=f"Quantum topic {i}. " * 200)
+        for i in range(3)
+    ]
+
+    result = embed_and_retrieve("What is quantum computing?", results, keywords=["quantum"], client=client)
+
+    build.assert_called_once_with(len(result.chunks) + 1)
+
+
+def test_build_embeddings_passes_its_text_count_to_the_limiter_as_cost(mocker):
+    from app.services import embedding_service
+
+    acquire = mocker.patch("app.core.rate_limiter.acquire_slot")
+    mocker.patch("app.services.embedding_service.GoogleGenerativeAIEmbeddings")
+
+    embedding_service._build_embeddings(51)
+
+    assert acquire.call_args.kwargs["cost"] == 51

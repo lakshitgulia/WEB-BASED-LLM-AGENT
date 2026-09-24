@@ -21,10 +21,12 @@ def acquire_slot(
     redis_client=None,
     now_fn=time.time,
     sleep_fn=time.sleep,
+    cost: int = 1,
 ) -> None:
-    """Block until a slot is available under `limit` calls per
+    """Block until `cost` slots are available under `limit` per
     `window_seconds`, throttling proactively instead of firing the call and
-    reactively handling a 429.
+    reactively handling a 429. `cost` is how many units Google will charge
+    the call, e.g. one per text in an embedding batch.
 
     Sliding-window log (a Redis sorted set of call timestamps), not a token
     bucket: Gemini's own 429 responses show a genuine rolling per-minute
@@ -36,6 +38,8 @@ def acquire_slot(
     coordinate across concurrent requests and, per DPR §10's
     stateless-service design, across processes/instances too.
     """
+    if cost > limit:
+        raise ValueError(f"cost {cost} can never fit under a limit of {limit} per window")
     client = redis_client or get_redis_client()
     key = f"quota:{name}"
 
@@ -48,15 +52,17 @@ def acquire_slot(
         pipe.zcard(key)
         _, count = pipe.execute()
 
-        if count < limit:
-            client.zadd(key, {uuid.uuid4().hex: now})
+        if count + cost <= limit:
+            client.zadd(key, {uuid.uuid4().hex: now for _ in range(cost)})
             client.expire(key, window_seconds)
             return
 
-        oldest = client.zrange(key, 0, 0, withscores=True)
-        if oldest:
-            _, oldest_ts = oldest[0]
-            wait_for = (oldest_ts + window_seconds) - now
+        # Wait until enough of the oldest entries age out to make room for all of `cost`.
+        must_expire = count + cost - limit
+        blocking = client.zrange(key, must_expire - 1, must_expire - 1, withscores=True)
+        if blocking:
+            _, blocking_ts = blocking[0]
+            wait_for = (blocking_ts + window_seconds) - now
         else:
             wait_for = 0.1
         sleep_fn(max(wait_for, 0.05))

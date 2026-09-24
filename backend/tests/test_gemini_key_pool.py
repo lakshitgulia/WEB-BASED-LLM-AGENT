@@ -425,11 +425,11 @@ def test_web_search_does_not_refuse_early_for_real_gateway_enabled_traffic(mocke
 def test_embeddings_take_their_key_from_the_pool(mocker, two_keys):
     embeddings = mocker.patch("app.services.embedding_service.GoogleGenerativeAIEmbeddings")
 
-    embedding_service._build_embeddings()
+    embedding_service._build_embeddings(1)
     assert embeddings.call_args.kwargs["google_api_key"] == "primary-key"
 
     mark_daily_exhausted("generation:key-1", LIMIT)
-    embedding_service._build_embeddings()
+    embedding_service._build_embeddings(1)
     assert embeddings.call_args.kwargs["google_api_key"] == "secondary-key"
 
 

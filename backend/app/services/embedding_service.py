@@ -34,16 +34,22 @@ class ChunkEmbedRetrieveResult:
     retrieved_chunks: list[RetrievedChunk]  # the top-k similarity hits for the query
 
 
-def _build_embeddings() -> GoogleGenerativeAIEmbeddings:
+def _build_embeddings(text_count: int) -> GoogleGenerativeAIEmbeddings:
     """Rate-limited here, not in embed_and_retrieve: a caller that injects
     a fake `embeddings` for testing never reaches this function, so it
     never touches the quota gate either — no real quota is at risk then.
+
+    Charges one slot per text the returned client will embed: Google counts
+    the per-minute embed quota per TEXT, not per request (verified live
+    2026-09-24 — two single requests of 60 texts each, back to back, 429'd
+    on the second). One slot per turn let a quick follow-up question blow
+    straight through the limit.
     """
     from app.core import rate_limiter
     from app.services.gemini_key_pool import get_key_pool
 
     settings = get_settings()
-    rate_limiter.acquire_slot("embedding", settings.EMBED_QUOTA_PER_MINUTE)
+    rate_limiter.acquire_slot("embedding", settings.EMBED_QUOTA_PER_MINUTE, cost=text_count)
     return GoogleGenerativeAIEmbeddings(
         model=EMBEDDING_MODEL,
         google_api_key=get_key_pool().active_key(),
@@ -178,7 +184,8 @@ def embed_and_retrieve(
         for doc in documents
     ]
 
-    embeddings = embeddings or _build_embeddings()
+    # +1: similarity_search below embeds the query too.
+    embeddings = embeddings or _build_embeddings(len(documents) + 1)
     client = client or _default_chroma_client()
     # Chroma collection names only allow [a-zA-Z0-9._-] — DPR §5 writes the
     # scope as "session_id:turn_id", but a colon is rejected outright, so a
