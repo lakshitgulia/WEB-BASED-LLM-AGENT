@@ -43,8 +43,10 @@ never silently mix in a non-Gemini answer.
 import json
 import logging
 
+from google.genai.errors import ServerError
 from langsmith import traceable
 
+from app.core import cache
 from app.core.retry import gemini_retry
 from app.services.gemini_key_pool import get_key_pool
 from app.services.llm_client import build_gemini_chat_client, build_structured_llm, invoke_structured
@@ -52,6 +54,23 @@ from app.llm_gateway.router_config import build_router
 from app.llm_gateway.tier_selector import select_tier
 
 logger = logging.getLogger(__name__)
+
+# After a Gemini 5xx ("high demand") that survives Gemini's own retry, every
+# generate_structured call skips Gemini for this long and goes straight to the
+# Router. Measured 2026-09-24 during a degraded window: 8 of 8 generation calls
+# hit a 503 first and each spent 8.4-12.6s (attempt, 5s pause, attempt) before
+# the Router answered in ~2-3s -- and Google charges every 503 to the daily
+# quota. Kept in Redis so every worker process shares it.
+GEMINI_DEGRADED_WINDOW_SECONDS = 90
+_GEMINI_DEGRADED_KEY = "gemini:degraded"
+
+
+def _gemini_is_degraded() -> bool:
+    return cache.get_redis_client().get(_GEMINI_DEGRADED_KEY) is not None
+
+
+def _mark_gemini_degraded() -> None:
+    cache.get_redis_client().setex(_GEMINI_DEGRADED_KEY, GEMINI_DEGRADED_WINDOW_SECONDS, "1")
 
 
 def _find_json_object(text: str) -> str | None:
@@ -150,10 +169,26 @@ def generate_structured(prompt: str, schema, router=None):
     always has), falling through to the Router on any failure that survives
     Gemini's own retries. @traceable so both attempts (and which one served
     the request) are visible in a trace, not just the outer LangGraph node.
+
+    While Gemini is marked degraded (a 5xx within the last
+    GEMINI_DEGRADED_WINDOW_SECONDS), the Router goes first; Gemini gets one
+    last-resort attempt (a single call, no retry) only if every backup
+    provider fails too, rather than failing a turn Gemini might still answer.
     """
+    if _gemini_is_degraded():
+        logger.info("Gemini returned a 5xx within the last %ss; skipping it, straight to the cloud Router.", GEMINI_DEGRADED_WINDOW_SECONDS)
+        try:
+            result, served_by = _call_router_structured(prompt, schema, router or build_router())
+        except Exception as exc:
+            logger.warning("Every backup provider failed (%s) while Gemini is marked degraded; trying Gemini once as a last resort.", type(exc).__name__)
+            return build_structured_llm(schema).invoke(prompt)
+        logger.info("Gateway fallback served by %s.", served_by)
+        return result
     try:
         return invoke_structured(build_structured_llm(schema), prompt)
     except Exception as exc:
+        if isinstance(exc, ServerError):
+            _mark_gemini_degraded()
         logger.warning("Gemini generation unavailable (%s); falling through to the gateway's cloud Router.", type(exc).__name__)
     result, served_by = _call_router_structured(prompt, schema, router or build_router())
     logger.info("Gateway fallback served by %s.", served_by)

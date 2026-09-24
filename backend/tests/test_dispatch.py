@@ -246,6 +246,124 @@ def test_no_configured_provider_raises_a_clear_error():
         dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
 
 
+# --- generate_structured(): the degraded-Gemini window ------------------------------------
+# Measured 2026-09-24: while Gemini was answering 503 "high demand", every
+# generation call spent 8.4-12.6s on Gemini (attempt, 5s pause, attempt) before
+# the Router answered. After one 5xx, calls skip Gemini for 90s.
+
+
+def _overloaded_503():
+    from langchain_google_genai.chat_models import GoogleAPIError
+
+    return GoogleAPIError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."}})
+
+
+def _gemini(mocker, side_effect=None, return_value=None):
+    mocker.patch.object(dispatch, "build_structured_llm")
+    return mocker.patch.object(dispatch, "invoke_structured", side_effect=side_effect, return_value=return_value)
+
+
+def test_a_gemini_503_marks_gemini_degraded_for_90_seconds_and_falls_through(mocker):
+    from app.core import cache
+
+    redis = cache.get_redis_client()
+    setex = mocker.spy(redis, "setex")
+    _gemini(mocker, side_effect=_overloaded_503())
+    router = _FakeStructuredRouter('{"intent": "web_only"}')
+
+    result = dispatch.generate_structured("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "web_only"
+    setex.assert_called_once_with("gemini:degraded", 90, "1")
+
+
+def test_while_degraded_gemini_is_skipped_entirely(mocker):
+    gemini = _gemini(mocker, side_effect=_overloaded_503())
+    first = _FakeStructuredRouter('{"intent": "web_only"}')
+    dispatch.generate_structured("first prompt", IntentClassification, router=first)
+    assert gemini.call_count == 1
+
+    second = _FakeStructuredRouter('{"intent": "doc_only"}')
+    result = dispatch.generate_structured("second prompt", IntentClassification, router=second)
+
+    assert result.intent == "doc_only"
+    assert gemini.call_count == 1  # not tried again inside the window
+    assert len(second.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [DailyQuotaExceeded.until_reset("generation", 100), ValueError("bug"), ConnectionError("blip")],
+    ids=["every key spent for the day", "bug", "network"],
+)
+def test_a_failure_that_is_not_a_5xx_does_not_mark_gemini_degraded(mocker, error):
+    gemini = _gemini(mocker, side_effect=error)
+    dispatch.generate_structured("p1", IntentClassification, router=_FakeStructuredRouter('{"intent": "web_only"}'))
+    dispatch.generate_structured("p2", IntentClassification, router=_FakeStructuredRouter('{"intent": "web_only"}'))
+
+    assert gemini.call_count == 2  # Gemini was still tried on the second call
+
+
+def test_once_the_window_lapses_gemini_is_tried_again(mocker):
+    from app.core import cache
+
+    gemini = _gemini(mocker, side_effect=[_overloaded_503(), IntentClassification(intent="both")])
+    dispatch.generate_structured("p1", IntentClassification, router=_FakeStructuredRouter('{"intent": "web_only"}'))
+
+    cache.get_redis_client()._strings.pop("gemini:degraded")  # what Redis's own 90s TTL does
+
+    result = dispatch.generate_structured("p2", IntentClassification, router=_FakeStructuredRouter(replies={}))
+    assert result.intent == "both"  # served by Gemini; the Router was never called
+    assert gemini.call_count == 2
+
+
+def _every_backup_fails():
+    return _FakeStructuredRouter(replies={model: RuntimeError(f"{model} down") for model in _FAKE_DEPLOYMENTS})
+
+
+def test_while_degraded_gemini_gets_one_last_resort_call_if_every_backup_fails(mocker):
+    from app.core import cache
+
+    cache.get_redis_client().setex("gemini:degraded", 90, "1")
+    llm = mocker.Mock()
+    llm.invoke.return_value = IntentClassification(intent="both")
+    mocker.patch.object(dispatch, "build_structured_llm", return_value=llm)
+    retrying_path = mocker.patch.object(dispatch, "invoke_structured")
+    router = _every_backup_fails()
+
+    result = dispatch.generate_structured("p", IntentClassification, router=router)
+
+    assert result.intent == "both"
+    assert len(router.calls) == 3  # every backup was tried first
+    llm.invoke.assert_called_once_with("p")  # then Gemini exactly once...
+    retrying_path.assert_not_called()  # ...not through the retry wrapper (no 5s pause, no second attempt)
+
+
+def test_while_degraded_a_failed_last_resort_fails_the_turn(mocker):
+    from app.core import cache
+
+    cache.get_redis_client().setex("gemini:degraded", 90, "1")
+    llm = mocker.Mock()
+    llm.invoke.side_effect = _overloaded_503()
+    mocker.patch.object(dispatch, "build_structured_llm", return_value=llm)
+
+    with pytest.raises(type(_overloaded_503())):
+        dispatch.generate_structured("p", IntentClassification, router=_every_backup_fails())
+
+    llm.invoke.assert_called_once()
+
+
+def test_a_gemini_success_leaves_no_degraded_flag(mocker):
+    from app.core import cache
+
+    _gemini(mocker, return_value=IntentClassification(intent="both"))
+    router = _FakeStructuredRouter(replies={})
+
+    assert dispatch.generate_structured("p", IntentClassification, router=router).intent == "both"
+    assert router.calls == []
+    assert cache.get_redis_client().get("gemini:degraded") is None
+
+
 # --- _call_gemini(): reuses the existing, unmodified key pool -----------------------------
 
 
