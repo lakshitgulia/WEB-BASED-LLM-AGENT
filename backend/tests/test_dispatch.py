@@ -2,6 +2,8 @@
 DPR §6 "option (c)", decided 2026-09-22). No live calls, no key required.
 """
 
+import pytest
+
 from app.core.rate_limiter import DailyQuotaExceeded
 from app.llm_gateway import dispatch
 from app.schemas import IntentClassification
@@ -111,14 +113,27 @@ class _FakeStructuredResponse:
         self.model = model
 
 
+_FAKE_DEPLOYMENTS = ("groq/fake-groq", "openrouter/fake-openrouter:free", "huggingface/fake-hf")
+
+
 class _FakeStructuredRouter:
-    def __init__(self, content: str):
-        self._content = content
+    """A Router over three fake fallback deployments, in the real
+    Groq -> OpenRouter -> HF order. `replies` maps a deployment's model to
+    the content it returns, or an exception it raises; by default only the
+    first deployment has a reply (calling any other is a test failure).
+    """
+
+    def __init__(self, content: str | None = None, replies: dict | None = None):
+        self._replies = replies if replies is not None else {_FAKE_DEPLOYMENTS[0]: content}
+        self.model_list = [{"model_name": "fast", "litellm_params": {"model": m}} for m in _FAKE_DEPLOYMENTS]
         self.calls = []
 
     def completion(self, **kwargs):
         self.calls.append(kwargs)
-        return _FakeStructuredResponse(self._content)
+        reply = self._replies[kwargs["model"]]
+        if isinstance(reply, Exception):
+            raise reply
+        return _FakeStructuredResponse(reply, model=kwargs["model"])
 
 
 def test_generate_structured_router_only_never_calls_gemini_even_for_a_gemini_eligible_prompt(mocker):
@@ -143,7 +158,8 @@ def test_generate_structured_router_only_never_calls_gemini_even_for_a_gemini_el
     build_structured_llm.assert_not_called()
     invoke_structured.assert_not_called()
     assert len(router.calls) == 1
-    assert router.calls[0]["model"] == "fast"
+    assert router.calls[0]["model"] == _FAKE_DEPLOYMENTS[0]
+    assert router.calls[0]["specific_deployment"] is True
 
 
 def test_generate_structured_router_only_parses_and_validates_the_routers_json_reply():
@@ -162,6 +178,72 @@ def test_generate_structured_router_only_builds_its_own_router_when_none_is_give
 
     assert result.intent == "web_only"
     assert len(fake.calls) == 1
+
+
+# --- _call_router_structured(): an unusable reply falls through to the next provider ------
+# Found live 2026-09-24: Groq answered 200 with EMPTY content, which isn't an
+# exception litellm's own fallbacks can see, so the whole turn failed with a
+# ValidationError while OpenRouter and Hugging Face were never tried.
+
+
+def test_an_empty_reply_falls_through_to_the_next_provider():
+    groq, openrouter, _hf = _FAKE_DEPLOYMENTS
+    router = _FakeStructuredRouter(replies={groq: "", openrouter: '{"intent": "doc_only"}'})
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "doc_only"
+    assert [c["model"] for c in router.calls] == [groq, openrouter]
+
+
+def test_a_none_reply_falls_through_to_the_next_provider():
+    groq, openrouter, _hf = _FAKE_DEPLOYMENTS
+    router = _FakeStructuredRouter(replies={groq: None, openrouter: '{"intent": "doc_only"}'})
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "doc_only"
+
+
+def test_a_reply_that_fails_schema_validation_falls_through_to_the_next_provider():
+    groq, openrouter, hf = _FAKE_DEPLOYMENTS
+    router = _FakeStructuredRouter(replies={
+        groq: '{"intent": "doc_only"',  # truncated mid-JSON
+        openrouter: '{"intent": "not-a-real-intent"}',  # valid JSON, wrong schema
+        hf: '{"intent": "both"}',
+    })
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "both"
+    assert [c["model"] for c in router.calls] == [groq, openrouter, hf]
+
+
+def test_a_provider_api_error_falls_through_to_the_next_provider():
+    groq, openrouter, _hf = _FAKE_DEPLOYMENTS
+    router = _FakeStructuredRouter(replies={groq: RuntimeError("429 rate limited"), openrouter: '{"intent": "web_only"}'})
+
+    result = dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert result.intent == "web_only"
+
+
+def test_when_every_provider_fails_the_last_error_is_raised_after_trying_each_once():
+    groq, openrouter, hf = _FAKE_DEPLOYMENTS
+    router = _FakeStructuredRouter(replies={groq: "", openrouter: RuntimeError("503"), hf: RuntimeError("hf down")})
+
+    with pytest.raises(RuntimeError, match="hf down"):
+        dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
+
+    assert [c["model"] for c in router.calls] == [groq, openrouter, hf]
+
+
+def test_no_configured_provider_raises_a_clear_error():
+    router = _FakeStructuredRouter(replies={})
+    router.model_list = []
+
+    with pytest.raises(RuntimeError, match="No fallback provider configured"):
+        dispatch.generate_structured_router_only("some prompt", IntentClassification, router=router)
 
 
 # --- _call_gemini(): reuses the existing, unmodified key pool -----------------------------

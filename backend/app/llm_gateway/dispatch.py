@@ -91,6 +91,14 @@ def _call_router_structured(prompt: str, schema, router):
     is validated the same way real structured output is: schema.model_validate_json
     raises if it doesn't match, which is a real, visible failure, not a
     silent bad answer.
+
+    Providers are tried one at a time, in model_list order (Groq ->
+    OpenRouter -> Hugging Face), each at most once; ANY failure moves on to
+    the next — an API error that survives litellm's own retries, or a 200
+    whose content is empty or doesn't validate. The latter is not an
+    exception litellm's own fallbacks can see, which is why the order is
+    walked here: found live (2026-09-24), Groq returned empty content and
+    the whole turn failed with the other two providers never tried.
     """
     schema_json = json.dumps(schema.model_json_schema())
     system_prompt = (
@@ -105,22 +113,33 @@ def _call_router_structured(prompt: str, schema, router):
         "objects must be a real JSON object with all of ITS OWN required "
         "properties — never a bare string or number standing in for it."
     )
-    response = router.completion(
-        model="fast",
-        # Generous: the real answer-generation prompt asks for a comprehensive,
-        # multi-paragraph, multi-citation answer, and some fallback models
-        # (Groq's openai/gpt-oss-20b) burn real completion-token budget on
-        # hidden reasoning before any visible output. Observed live
-        # (2026-09-22): 800 returned EMPTY content (cut off mid-reasoning);
-        # 2048 returned a real ~350-word cited answer truncated mid-JSON
-        # (cut off inside a string value, still invalid). 4096 leaves real
-        # headroom for both the reasoning pass and a full JSON payload.
-        max_tokens=4096,
-        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
-    )
-    content = response.choices[0].message.content
-    block = _find_json_object(content) or content
-    return schema.model_validate_json(block), response.model
+    models = [deployment["litellm_params"]["model"] for deployment in router.model_list]
+    if not models:
+        raise RuntimeError("No fallback provider configured: set GROQ_API_KEY, OPENROUTER_API_KEY or HUGGINGFACE_API_KEY.")
+    last_error = None
+    for model in models:
+        try:
+            response = router.completion(
+                model=model,
+                specific_deployment=True,
+                # Generous: the real answer-generation prompt asks for a comprehensive,
+                # multi-paragraph, multi-citation answer, and some fallback models
+                # (Groq's openai/gpt-oss-20b) burn real completion-token budget on
+                # hidden reasoning before any visible output. Observed live
+                # (2026-09-22): 800 returned EMPTY content (cut off mid-reasoning);
+                # 2048 returned a real ~350-word cited answer truncated mid-JSON
+                # (cut off inside a string value, still invalid). 4096 leaves real
+                # headroom for both the reasoning pass and a full JSON payload.
+                max_tokens=4096,
+                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+            )
+            content = response.choices[0].message.content or ""
+            block = _find_json_object(content) or content
+            return schema.model_validate_json(block), response.model
+        except Exception as exc:
+            logger.warning("Fallback provider %s failed (%s); trying the next one, if any.", model, type(exc).__name__)
+            last_error = exc
+    raise last_error
 
 
 @traceable(name="gateway_generate_structured", run_type="chain")
