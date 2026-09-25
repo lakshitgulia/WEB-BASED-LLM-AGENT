@@ -513,23 +513,25 @@ def test_when_every_key_is_spent_embedding_fails_fast_with_a_plain_error_and_det
     assert f"2 keys x {EMBED_LIMIT} = {2 * EMBED_LIMIT} per day" in log
 
 
-def test_a_turn_whose_embeddings_are_spent_everywhere_fails_without_any_retry_wait(mocker, two_keys):
+def test_a_turn_whose_gemini_embeddings_are_spent_everywhere_moves_to_local_without_any_retry_wait(mocker, two_keys):
     """End to end through embed_and_retrieve: the retry layer around
-    add_documents must not sleep on a spent day -- the old behaviour waited
-    the 429's claimed ~59s, up to twice, before failing anyway."""
+    add_documents must not sleep on a spent day (the old behaviour treated the
+    429's claimed ~59s as retryable) -- the turn goes straight to the local model."""
     import chromadb
+    from langchain_core.embeddings import DeterministicFakeEmbedding
 
     from app.services.search_service import SearchResult
 
     calls = _fake_embeddings(mocker, {"primary-key": _quota_error(EMBED_DAILY_429), "secondary-key": _quota_error(EMBED_DAILY_429)})
     sleep = mocker.patch.object(embedding_service._add_documents_with_retry.retry, "sleep")
+    mocker.patch.object(embedding_service, "_build_local_embeddings", return_value=DeterministicFakeEmbedding(size=384))
     results = [SearchResult(title="A", url="https://a.example", content="Solar panels in the cold. " * 20)]
 
-    with pytest.raises(DailyQuotaExceeded):
-        embedding_service.embed_and_retrieve("solar?", results, client=chromadb.EphemeralClient())
+    result = embedding_service.embed_and_retrieve("solar?", results, client=chromadb.EphemeralClient())
 
+    assert result.retrieved_chunks
     sleep.assert_not_called()
-    assert [key for key, _ in calls] == ["primary-key", "secondary-key"]
+    assert [key for key, _ in calls] == ["primary-key", "secondary-key"]  # each Gemini key once, then local
 
 
 def test_get_embedding_key_pool_is_built_from_settings(two_keys):

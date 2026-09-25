@@ -119,6 +119,19 @@ def fake_redis():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_local_embedding_model(mocker):
+    """No test may load the real bge-small model (slow, and it may not be on
+    disk): reading it raises unless a test patches the reader itself, and the
+    once-per-process model cache starts empty for every test.
+    """
+    mocker.patch(
+        "app.services.embedding_service._read_local_model_from_disk",
+        side_effect=RuntimeError("tests must not load the real local embedding model"),
+    )
+    mocker.patch("app.services.embedding_service._local_model", None)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_redis(mocker):
     """No test may touch a real Redis (one may well be running on a dev
     machine): the limiter's and the cache's default client accessors both

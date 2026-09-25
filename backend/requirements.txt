@@ -21,6 +21,12 @@ langchain-text-splitters==1.1.2
 langchain-chroma==1.1.0
 chromadb==1.5.9
 
+# Last-resort local embeddings (BAAI/bge-small-en-v1.5, app/services/embedding_service.py)
+# when every Gemini key fails. Both already arrive via docling; pinned to those
+# same versions because the embedding code now imports them directly.
+torch==2.14.0
+transformers==5.17.0
+
 # Chat history persistence (LangGraph checkpointers)
 langgraph-checkpoint-sqlite==3.1.1
 

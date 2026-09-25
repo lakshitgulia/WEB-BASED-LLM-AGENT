@@ -109,7 +109,7 @@ export default function useChat() {
           // User-initiated stop — not a failure, no error card.
         } else {
           setErrorFor(text);
-          if (err.code === "daily_quota_exhausted") setErrorMessage(err.message);
+          if (err.code === "daily_quota_exhausted" || err.code === "search_unavailable") setErrorMessage(err.message);
         }
       } finally {
         setStatusText(null);

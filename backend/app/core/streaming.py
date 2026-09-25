@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from app.core.concurrency import abort_turn, begin_turn
 from app.core.rate_limiter import DailyQuotaExceeded
 from app.graph.pipeline import get_graph
+from app.services.embedding_service import EmbeddingUnavailable
 from app.schemas import ChatRequest, consulted_sources
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,9 @@ def _error_event(exc: Exception) -> str:
     """
     if isinstance(exc, DailyQuotaExceeded):
         return _sse("error", {"code": "daily_quota_exhausted", "message": exc.user_message})
+    if isinstance(exc, EmbeddingUnavailable):
+        logger.error("chat stream failed: no embedding provider could serve the turn", exc_info=exc)
+        return _sse("error", {"code": "search_unavailable", "message": exc.user_message})
     logger.error("chat stream failed", exc_info=exc)
     return _sse("error", {"code": "internal_error", "message": GENERIC_ERROR_MESSAGE})
 

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -25,12 +26,16 @@ from app.schemas import (
     SessionOut,
     SessionRename,
 )
+from app.services.embedding_service import EmbeddingUnavailable
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     await close_checkpointer()
+
+
+logger = logging.getLogger(__name__)
 
 
 app = FastAPI(title="Web-Grounded RAG Assistant", lifespan=lifespan)
@@ -43,6 +48,12 @@ async def daily_quota_exceeded_handler(_request: Request, exc: DailyQuotaExceede
         content={"code": "daily_quota_exhausted", "detail": exc.user_message},
         headers={"Retry-After": str(int(exc.resets_in_seconds) + 1)},
     )
+
+
+@app.exception_handler(EmbeddingUnavailable)
+async def embedding_unavailable_handler(_request: Request, exc: EmbeddingUnavailable) -> JSONResponse:
+    logger.error("no embedding provider could serve the turn", exc_info=exc)
+    return JSONResponse(status_code=503, content={"code": "search_unavailable", "detail": exc.user_message})
 
 
 @app.get("/health")
