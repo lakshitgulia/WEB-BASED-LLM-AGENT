@@ -8,6 +8,7 @@ import {
   renameSession as apiRenameSession,
   deleteSession as apiDeleteSession,
 } from "../api.js";
+import { parseUtc } from "../lib/parseUtc.js";
 
 function toDisplayCitations(citations) {
   return citations.map((c, i) => ({ index: c.index ?? i + 1, url: c.url, title: c.title, snippet: c.snippet ?? null }));
@@ -62,7 +63,7 @@ export default function useChat() {
       const list = (await apiListSessions()).map((s) => ({
         id: s.session_id,
         title: s.title,
-        updatedAt: new Date(s.updated_at).getTime(),
+        updatedAt: parseUtc(s.updated_at).getTime(),
       }));
       setSessions(list);
       return list;

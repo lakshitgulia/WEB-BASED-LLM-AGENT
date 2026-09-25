@@ -1,7 +1,9 @@
 import Icon from "./Icon.jsx";
 import { relativeTime } from "../lib/relativeTime.js";
+import { useNow } from "../lib/useNow.js";
 
 export default function Sidebar({ sessions, currentSessionId, onSelectSession, onNewChat, onDeleteSession, isOpen, onClose }) {
+  const now = useNow(); // re-renders every minute so "Xm/Xh ago" labels below keep advancing on their own
   return (
     <>
       {isOpen && (
@@ -48,7 +50,7 @@ export default function Sidebar({ sessions, currentSessionId, onSelectSession, o
                 {session.title}
               </button>
               <span className="ml-2 shrink-0 font-label text-[11px] text-current opacity-70 group-hover:hidden">
-                {relativeTime(session.updatedAt)}
+                {relativeTime(session.updatedAt, now)}
               </span>
               <button
                 type="button"
