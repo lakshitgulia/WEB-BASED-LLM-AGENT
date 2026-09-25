@@ -49,6 +49,13 @@ genuinely can't tell, to stop and ask you directly rather than guess.
   *(An Ollama 3B local last-resort tier was considered and scoped early on,
   but deliberately never built — the 4-provider cloud chain has proven
   sufficient in every real test so far.)*
+- **Embeddings have a fallback too.** Gemini embeds first, with its own
+  per-key daily quota tracked separately from generation. If every key
+  fails, the whole turn (retrieved chunks and the query, one model, never
+  mixed) is re-embedded by a local `BAAI/bge-small-en-v1.5` model, baked
+  into the Docker image at build time so it's never downloaded mid-request.
+  If that also fails, the user gets an honest, specific message rather than
+  a generic error.
 - **Document and image ingestion.** Uploaded PDFs/images are parsed with
   **Docling** (fast, free, CPU-local text extraction) first; if extraction
   quality comes back poor (a scanned page, a chart-heavy image), it falls
@@ -97,7 +104,7 @@ prompt → contextualize (rewrite follow-ups using history)
        → extract keywords (YAKE)
        → web search (Tavily, top 10)
        → rank/filter (BM25 against keywords)
-       → chunk + embed (Gemini embeddings) → retrieve (Chroma, per-turn collection)
+       → chunk + embed (Gemini embeddings, local bge-small if Gemini fails) → retrieve (Chroma, per-turn collection)
        → generate (LLM gateway, cited answer)
        → assemble citations
        → persist turn (chat log + checkpointer)
@@ -257,6 +264,13 @@ surviving `docker-compose restart`. The ColPali service (step 5) is
 deliberately **not** part of this stack — it's never started by
 `docker-compose up`, on purpose, so the deployed system behaves identically
 for every user regardless of whether they personally have it running.
+
+The backend image's build also downloads the local fallback embedding
+model (`BAAI/bge-small-en-v1.5`, used only if every Gemini embedding key
+fails) — a one-time network fetch baked into the image itself, not
+something that happens on every container start. This makes the first
+`--build` slower; rebuilds after an app-code-only change reuse that layer
+from cache and don't re-download it.
 
 ## API endpoints
 
