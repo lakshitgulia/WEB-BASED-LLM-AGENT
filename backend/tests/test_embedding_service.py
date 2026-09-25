@@ -245,3 +245,30 @@ def test_build_embeddings_passes_its_text_count_to_the_limiter_as_cost(mocker):
     embedding_service._build_embeddings(51)
 
     assert acquire.call_args.kwargs["cost"] == 51
+
+
+# --- publish dates travel from the search result to the retrieved chunk ---
+
+
+def test_chunks_carry_their_sources_publish_date_and_undated_ones_carry_none():
+    documents = chunk_results([
+        SearchResult(title="New", url="https://new.example", content="Fresh news. " * 5, published_date="2026-09-24"),
+        SearchResult(title="Old", url="https://old.example", content="Old news. " * 5),
+    ])
+
+    by_url = {doc.metadata["url"]: doc.metadata for doc in documents}
+    assert by_url["https://new.example"]["published_date"] == "2026-09-24"
+    assert "published_date" not in by_url["https://old.example"]  # Chroma rejects None metadata values
+
+
+def test_retrieved_chunks_carry_the_publish_date_through_the_vector_store():
+    results = [
+        SearchResult(title="New", url="https://new.example", content="Quantum computing news. " * 10, published_date="2026-09-24"),
+        SearchResult(title="Old", url="https://old.example", content="Quantum computing history. " * 10),
+    ]
+
+    result = embed_and_retrieve("quantum computing", results, embeddings=DeterministicFakeEmbedding(size=32), client=chromadb.EphemeralClient())
+
+    dates = {chunk.url: chunk.published_date for chunk in result.retrieved_chunks}
+    assert dates["https://new.example"] == "2026-09-24"
+    assert dates["https://old.example"] is None

@@ -1,3 +1,5 @@
+from datetime import date, datetime, timezone
+
 from app.schemas import AnswerWithCitations
 
 # Single, reviewable location for every prompt template this service uses.
@@ -14,6 +16,9 @@ PROMPTS = {
         "You are a research assistant that answers questions using ONLY the "
         "numbered source excerpts provided below. Do not use any outside "
         "knowledge, and do not answer from anything other than these excerpts.\n"
+        "\n"
+        "Today's date is {today} (UTC). Each web excerpt shows its published "
+        "date when the search provided one, or 'unknown'.\n"
         "\n"
         "The question was reduced to these key topics/terms during search — "
         "address EACH one that the excerpts actually contain information about "
@@ -58,6 +63,13 @@ PROMPTS = {
         "or padding around it.\n"
         "6. In the `citations` field, list every excerpt you actually cited, "
         "using its exact `index` as given below.\n"
+        "7. Recency: when excerpts cover the same thing at different times or "
+        "disagree, prefer the most recently published ones and say what date "
+        "the information is from. If excerpts conflict, say so plainly rather "
+        "than silently picking one. If the question is about the present and "
+        "the newest excerpt is old compared with today's date, say what date "
+        "the latest available source is from. Only state a date that an "
+        "excerpt's published date or its text actually gives.\n"
         "\n"
         "Before finishing, check each sentence: can you point to the words in "
         "a cited excerpt that state it? If not, delete it or rewrite it to "
@@ -78,17 +90,20 @@ def _build_llm():
     return build_structured_llm(AnswerWithCitations)
 
 
-def format_sources(chunks) -> str:
-    lines = []
-    for i, chunk in enumerate(chunks, start=1):
-        lines.append(f"[{i}] (url: {chunk.url}, title: {chunk.title})\n{chunk.text}")
-    return "\n\n".join(lines)
-
-
 # Mirrors app/graph/nodes.py::ATTACHMENT_URL_SCHEME. Not imported from there
 # to avoid a circular import (nodes.py imports this module) -- duplicating
 # one string constant is cheaper than restructuring imports for it.
 _ATTACHMENT_URL_SCHEME = "attachment://"
+
+
+def format_sources(chunks) -> str:
+    lines = []
+    for i, chunk in enumerate(chunks, start=1):
+        # An uploaded document has no publish date to speak of; only web excerpts get one.
+        published = "" if chunk.url.startswith(_ATTACHMENT_URL_SCHEME) else f", published: {chunk.published_date or 'unknown'}"
+        lines.append(f"[{i}] (url: {chunk.url}, title: {chunk.title}{published})\n{chunk.text}")
+    return "\n\n".join(lines)
+
 
 _WEB_DEPTH_TARGET = (
     "For a typical substantive question backed by real source material, the "
@@ -115,6 +130,10 @@ def _depth_target(chunks) -> str:
     return _WEB_DEPTH_TARGET
 
 
+def _today_utc() -> date:
+    return datetime.now(timezone.utc).date()
+
+
 def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> str:
     """The rendered answer_generation prompt — the single source of this
     prompt's construction, shared by generate_answer (Gemini-only) and
@@ -126,6 +145,7 @@ def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> st
         keywords=", ".join(keywords) if keywords else "(none extracted)",
         sources=format_sources(chunks),
         depth_target=_depth_target(chunks),
+        today=_today_utc().isoformat(),
     )
 
 

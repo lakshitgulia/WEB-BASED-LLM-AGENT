@@ -28,6 +28,7 @@ class RetrievedChunk:
     text: str
     url: str
     title: str
+    published_date: str | None = None  # the source's, when Tavily gave one
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,15 @@ def _add_documents_with_retry(vector_store: Chroma, documents: list[Document]) -
     vector_store.add_documents(documents)
 
 
+def _to_retrieved_chunk(doc: Document) -> RetrievedChunk:
+    return RetrievedChunk(
+        text=doc.page_content,
+        url=doc.metadata.get("url", ""),
+        title=doc.metadata.get("title", ""),
+        published_date=doc.metadata.get("published_date"),
+    )
+
+
 def chunk_results(results: list[SearchResult], max_source_chars: int | None = None) -> list[Document]:
     """Split surviving results into chunks, truncating each result's content
     first. A single "raw_content" result can be an entire article (a full
@@ -130,9 +140,10 @@ def chunk_results(results: list[SearchResult], max_source_chars: int | None = No
     for result in results:
         truncated_content = result.content[:limit]
         for chunk_text in splitter.split_text(truncated_content):
-            documents.append(
-                Document(page_content=chunk_text, metadata={"url": result.url, "title": result.title})
-            )
+            metadata = {"url": result.url, "title": result.title}
+            if result.published_date:  # Chroma rejects None metadata values
+                metadata["published_date"] = result.published_date
+            documents.append(Document(page_content=chunk_text, metadata=metadata))
     return documents
 
 
@@ -203,10 +214,7 @@ def embed_and_retrieve(
     if not documents:
         return ChunkEmbedRetrieveResult(chunks=[], retrieved_chunks=[])
 
-    all_chunks = [
-        RetrievedChunk(text=doc.page_content, url=doc.metadata.get("url", ""), title=doc.metadata.get("title", ""))
-        for doc in documents
-    ]
+    all_chunks = [_to_retrieved_chunk(doc) for doc in documents]
 
     # +1: similarity_search below embeds the query too.
     embeddings = embeddings or _build_embeddings(len(documents) + 1)
@@ -224,10 +232,7 @@ def embed_and_retrieve(
     try:
         _add_documents_with_retry(vector_store, documents)
         hits = vector_store.similarity_search(query, k=min(k, len(documents)))
-        retrieved_chunks = [
-            RetrievedChunk(text=doc.page_content, url=doc.metadata.get("url", ""), title=doc.metadata.get("title", ""))
-            for doc in hits
-        ]
+        retrieved_chunks = [_to_retrieved_chunk(doc) for doc in hits]
     finally:
         vector_store.delete_collection()
 

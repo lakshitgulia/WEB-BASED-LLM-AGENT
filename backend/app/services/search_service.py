@@ -46,6 +46,9 @@ class SearchResult:
     title: str
     url: str
     content: str
+    # Tavily's best estimate of when the page was published or last updated;
+    # None when it detected no date (or for results cached before this field).
+    published_date: str | None = None
 
 
 def _build_search_tool():
@@ -85,7 +88,10 @@ def search(query: str, tool=None, redis_client=None) -> list[SearchResult]:
         return [SearchResult(**item) for item in cached]
 
     tool = tool or _build_search_tool()
-    invoke_args = {"query": query}
+    # Per call, not at tool construction: langchain_tavily silently drops
+    # include_published_date when set at build time (verified 2026-09-25),
+    # and for topic "general" Tavily only returns dates when asked.
+    invoke_args = {"query": query, "include_published_date": True}
     if is_time_sensitive(query):
         invoke_args["time_range"] = RECENCY_TIME_RANGE
     raw = _invoke(tool, invoke_args)
@@ -101,6 +107,7 @@ def search(query: str, tool=None, redis_client=None) -> list[SearchResult]:
             # Prefer the full article text (raw_content) when available;
             # fall back to the short snippet Tavily always returns.
             content=item.get("raw_content") or item.get("content", ""),
+            published_date=item.get("published_date"),
         )
         for item in items
     ]

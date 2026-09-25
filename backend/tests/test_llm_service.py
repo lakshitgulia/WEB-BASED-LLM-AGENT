@@ -21,8 +21,8 @@ def test_format_sources_numbers_chunks_with_url_and_title():
 
     formatted = format_sources(chunks)
 
-    assert "[1] (url: https://a.example, title: A)\nchunk one text" in formatted
-    assert "[2] (url: https://b.example, title: B)\nchunk two text" in formatted
+    assert "[1] (url: https://a.example, title: A, published: unknown)\nchunk one text" in formatted
+    assert "[2] (url: https://b.example, title: B, published: unknown)\nchunk two text" in formatted
 
 
 def test_generate_answer_passes_question_and_sources_into_the_prompt():
@@ -158,3 +158,38 @@ def test_depth_rule_still_forbids_padding_a_thin_answer():
     prompt = build_prompt("q", [RetrievedChunk(text="t", url="https://example.com/a", title="A")])
 
     assert "do not stretch it to reach a length target" in prompt
+
+
+# --- recency: today's date, each source's publish date, and the rule to use them ---
+
+
+def test_each_web_excerpt_shows_its_publish_date():
+    formatted = format_sources([RetrievedChunk(text="t", url="https://a.example", title="A", published_date="2026-09-24T06:00:00Z")])
+
+    assert "[1] (url: https://a.example, title: A, published: 2026-09-24T06:00:00Z)\nt" in formatted
+
+
+def test_an_uploaded_document_excerpt_gets_no_publish_date_label():
+    formatted = format_sources([RetrievedChunk(text="t", url="attachment://report.pdf", title="report.pdf")])
+
+    assert "[1] (url: attachment://report.pdf, title: report.pdf)\nt" in formatted
+    assert "published" not in formatted
+
+
+def test_the_prompt_states_todays_date(mocker):
+    from datetime import date
+
+    from app.services import llm_service
+
+    mocker.patch.object(llm_service, "_today_utc", return_value=date(2026, 9, 25))
+
+    assert "Today's date is 2026-09-25 (UTC)." in build_prompt("q", [])
+
+
+def test_the_prompt_tells_the_model_to_prefer_recent_sources_and_flag_dated_or_conflicting_ones():
+    prompt = build_prompt("q", [])
+
+    assert "prefer the most recently published ones and say what date" in prompt
+    assert "If excerpts conflict, say so plainly" in prompt
+    assert "say what date the latest available source is from" in prompt
+    assert "Only state a date that an excerpt's published date or its text actually gives" in prompt  # stays grounded
