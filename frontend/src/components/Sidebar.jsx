@@ -61,18 +61,6 @@ export default function Sidebar({ sessions, currentSessionId, onSelectSession, o
             </div>
           ))}
         </div>
-
-        <div className="border-t border-outline-variant/30 p-3">
-          <div className="flex items-center gap-3 rounded-2xl p-2">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-outline-variant/40 bg-surface-container-low font-headline text-sm text-on-surface">
-              AK
-            </div>
-            <div className="min-w-0">
-              <p className="truncate font-headline text-sm leading-tight text-on-surface">Alex Kim</p>
-              <p className="truncate font-body text-xs leading-tight text-on-surface-variant">alex.kim@example.com</p>
-            </div>
-          </div>
-        </div>
       </aside>
     </>
   );
