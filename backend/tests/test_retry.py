@@ -186,3 +186,103 @@ def test_a_503_that_clears_on_the_retry_succeeds(mocker):
     mocker.patch.object(recovers.retry, "sleep")
     assert recovers() == "ok"
     assert len(calls) == 2
+
+
+# --- permanent client errors (400/401/403/404, context overflow) never retry ---
+# Confirmed live 2026-09-25: an invalid Gemini API key was retried 3 times
+# for nothing (each attempt failing the same way) before the call failed
+# anyway -- a real, reproducible time cost with zero chance of succeeding.
+
+
+def _real_invalid_key_error():
+    """The exact exception a real invalid API key raises through the real,
+    installed ChatGoogleGenerativeAI client (reproduced live 2026-09-25,
+    not guessed): GoogleInvalidRequestError, a genuine
+    ModelInvalidRequestError -> ModelError.
+    """
+    from langchain_google_genai.chat_models import GoogleInvalidRequestError
+
+    return GoogleInvalidRequestError("Error calling model 'gemini-3.6-flash' (INVALID_ARGUMENT): 400 INVALID_ARGUMENT.")
+
+
+def test_gemini_retry_does_not_retry_a_real_invalid_api_key_error(mocker):
+    calls = []
+
+    @gemini_retry
+    def bad_key():
+        calls.append(1)
+        raise _real_invalid_key_error()
+
+    sleep = mocker.patch.object(bad_key.retry, "sleep")
+
+    with pytest.raises(type(_real_invalid_key_error())):
+        bad_key()
+
+    assert len(calls) == 1  # no retry at all -- a second attempt would fail identically
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_class_path",
+    [
+        "langchain_core.exceptions.ModelAuthenticationError",
+        "langchain_core.exceptions.ModelPermissionDeniedError",
+        "langchain_core.exceptions.ModelInvalidRequestError",
+        "langchain_core.exceptions.ModelNotFoundError",
+        "langchain_core.exceptions.ContextOverflowError",
+    ],
+)
+def test_gemini_retry_does_not_retry_any_permanent_model_error(mocker, error_class_path):
+    import importlib
+
+    module_path, class_name = error_class_path.rsplit(".", 1)
+    error_class = getattr(importlib.import_module(module_path), class_name)
+    calls = []
+
+    @gemini_retry
+    def permanently_broken():
+        calls.append(1)
+        raise error_class("permanent failure")
+
+    mocker.patch.object(permanently_broken.retry, "sleep")
+
+    with pytest.raises(error_class):
+        permanently_broken()
+
+    assert len(calls) == 1
+
+
+def test_transient_errors_still_retry_after_the_permanent_error_fix(mocker):
+    """The fix must be narrow: it must not accidentally stop retrying the
+    genuinely transient errors this project depends on elsewhere (a real
+    503 during an outage, a per-minute 429, a network blip)."""
+    calls = []
+
+    @gemini_retry
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise _overloaded_503()
+        return "ok"
+
+    mocker.patch.object(flaky.retry, "sleep")
+
+    assert flaky() == "ok"
+    assert len(calls) == 2
+
+
+def test_a_genuine_per_minute_rate_limit_still_retries():
+    """Not the daily-quota 429 (already excluded elsewhere) -- a genuine
+    short-lived per-minute rate limit must still retry and wait the
+    server's own retryDelay, unaffected by the permanent-error fix."""
+    calls = []
+
+    @gemini_retry
+    def rate_limited():
+        calls.append(1)
+        if len(calls) == 1:
+            raise _make_429_error(0.01)
+        return "ok"
+
+    assert rate_limited() == "ok"
+    assert len(calls) == 2

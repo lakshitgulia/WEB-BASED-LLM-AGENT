@@ -84,3 +84,86 @@ def test_dedupe_preserves_snippet_on_the_surviving_entry():
     _remapped_answer, deduped = _dedupe_citations_and_remap_markers(answer, citations)
 
     assert deduped[0].snippet == "The real chunk text."
+
+
+# --- adjacent duplicate markers, e.g. "...Core Stage [1][1]." (live, 2026-09-25) ---
+# Two originally-DIFFERENT indices citing the same URL (two chunks of one
+# article) both remap to the same deduped index and land next to each other.
+
+
+def test_two_different_indices_from_the_same_url_landing_adjacent_collapse_to_one_marker():
+    citations = [
+        Citation(index=1, url="https://nasa.gov/artemis", title="Artemis"),
+        Citation(index=2, url="https://nasa.gov/artemis", title="Artemis"),  # same URL as [1]
+    ]
+    answer = "The RS-25 engines have been installed on the SLS Core Stage [1][2]."
+
+    remapped_answer, deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert len(deduped) == 1
+    assert remapped_answer == "The RS-25 engines have been installed on the SLS Core Stage [1]."
+
+
+def test_adjacent_duplicates_collapse_even_with_a_space_between_them():
+    citations = [
+        Citation(index=1, url="https://nasa.gov/artemis", title="Artemis"),
+        Citation(index=2, url="https://nasa.gov/artemis", title="Artemis"),
+    ]
+    answer = "Training is underway [1] [2]."
+
+    remapped_answer, _deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert remapped_answer == "Training is underway [1]."
+
+
+def test_three_adjacent_duplicates_collapse_to_one():
+    citations = [
+        Citation(index=1, url="https://a.example", title="A"),
+        Citation(index=2, url="https://a.example", title="A"),
+        Citation(index=3, url="https://a.example", title="A"),
+    ]
+    answer = "Fact stated three times [1][2][3]."
+
+    remapped_answer, _deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert remapped_answer == "Fact stated three times [1]."
+
+
+def test_adjacent_but_genuinely_different_citations_are_not_collapsed():
+    """The bug is specifically same-index duplication after remap -- two
+    DIFFERENT sources cited back to back is normal and must survive."""
+    citations = [
+        Citation(index=1, url="https://a.example", title="A"),
+        Citation(index=2, url="https://b.example", title="B"),
+    ]
+    answer = "Two sources agree [1][2]."
+
+    remapped_answer, deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert len(deduped) == 2
+    assert remapped_answer == "Two sources agree [1][2]."
+
+
+def test_the_same_index_reused_in_a_later_separate_sentence_is_not_collapsed():
+    """Every sentence carries its own marker by design (llm_service.py rule
+    4) -- [1] appearing again after real text between must NOT be merged
+    away, only truly adjacent repeats."""
+    citations = [Citation(index=1, url="https://a.example", title="A")]
+    answer = "First claim [1]. A second, separate claim from the same source [1]."
+
+    remapped_answer, _deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert remapped_answer == answer
+
+
+def test_normal_single_citation_answers_render_unchanged():
+    citations = [
+        Citation(index=1, url="https://a.example", title="A"),
+        Citation(index=2, url="https://b.example", title="B"),
+    ]
+    answer = "One fact [1]. Another fact [2]."
+
+    remapped_answer, deduped = _dedupe_citations_and_remap_markers(answer, citations)
+
+    assert remapped_answer == answer
+    assert [c.index for c in deduped] == [1, 2]

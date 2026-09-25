@@ -18,6 +18,16 @@ COPY --from=builder /root/.local /root/.local
 ENV PATH=/root/.local/bin:$PATH \
     PYTHONUNBUFFERED=1
 
+# Last-resort local embedding model (app/services/embedding_service.py) —
+# baked into the image so it's on disk before any request needs it: the
+# runtime load path uses local_files_only=True and must never attempt a
+# download mid-request. Its own layer, before COPY app, so editing app code
+# doesn't invalidate this (large, network-dependent) download on rebuild.
+RUN python -c "\
+from transformers import AutoModel, AutoTokenizer; \
+AutoTokenizer.from_pretrained('BAAI/bge-small-en-v1.5'); \
+AutoModel.from_pretrained('BAAI/bge-small-en-v1.5')"
+
 COPY app ./app
 
 # SQLite files (chat log + checkpointer) live here — mounted as a named

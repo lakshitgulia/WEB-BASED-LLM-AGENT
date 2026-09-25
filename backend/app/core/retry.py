@@ -1,7 +1,28 @@
 from google.genai.errors import ServerError
-from langchain_core.exceptions import ModelError
+from langchain_core.exceptions import (
+    ContextOverflowError,
+    ModelAuthenticationError,
+    ModelError,
+    ModelInvalidRequestError,
+    ModelNotFoundError,
+    ModelPermissionDeniedError,
+)
 from langchain_google_genai._common import GoogleGenerativeAIError
 from tenacity import retry, retry_if_exception, wait_exponential
+
+# Client-side errors that retrying can never fix: a bad request, a bad/missing
+# key, no permission, a model name that doesn't exist, or a prompt too long
+# for the context window. Confirmed live 2026-09-25: an invalid API key
+# surfaces as GoogleInvalidRequestError (-> ModelInvalidRequestError), which
+# _is_retryable's own ModelError check below would otherwise retry 3 times
+# for nothing before failing anyway.
+_PERMANENT_MODEL_ERRORS = (
+    ModelAuthenticationError,
+    ModelPermissionDeniedError,
+    ModelInvalidRequestError,
+    ModelNotFoundError,
+    ContextOverflowError,
+)
 
 
 def _iter_error_detail_items(error: BaseException):
@@ -107,6 +128,11 @@ def _is_retryable(error: BaseException) -> bool:
         # Its RetryInfo claims seconds (59s on a real embedding one,
         # 2026-09-24) but the real wait is until midnight Pacific: retrying
         # only stalls the turn before it fails anyway.
+        return False
+    if isinstance(error, _PERMANENT_MODEL_ERRORS):
+        # A bad request, key, permission, model name, or an over-length
+        # prompt never succeeds on retry -- confirmed live 2026-09-25, an
+        # invalid key was retried 3 times for nothing before failing anyway.
         return False
     return isinstance(error, (ModelError, GoogleGenerativeAIError, ConnectionError, TimeoutError))
 

@@ -29,6 +29,10 @@ from app.services import (
 )
 
 _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+# A marker immediately followed by one or more literal repeats of itself
+# (whitespace only in between) -- not two DIFFERENT markers back to back
+# ("[1][2]"), and not the same index reused in a later, separate sentence.
+_ADJACENT_DUPLICATE_MARKER_RE = re.compile(r"(\[\d+(?:\s*,\s*\d+)*\])(?:\s*\1)+")
 
 # The synthetic scheme attachment_chunk_embed_retrieve_node gives a
 # document-sourced chunk (DPR §20.1) -- not a real, navigable URL. Shared
@@ -600,6 +604,12 @@ def _dedupe_citations_and_remap_markers(answer: str, citations: list[Citation]) 
         return "[" + ", ".join(str(n) for n in new_numbers) + "]"
 
     remapped_answer = _CITATION_MARKER_RE.sub(_remap, answer)
+    # Two originally-different indices citing the same URL (e.g. two chunks
+    # of one article) both remap to the same deduped index and can land
+    # right next to each other -- seen live as "...Core Stage [1][1]."
+    # Collapsing them here, not by changing what the model cites, since the
+    # model's two markers were legitimate before dedup made them identical.
+    remapped_answer = _ADJACENT_DUPLICATE_MARKER_RE.sub(r"\1", remapped_answer)
     return remapped_answer, deduped
 
 
