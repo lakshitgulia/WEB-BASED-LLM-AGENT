@@ -1,6 +1,5 @@
-from datetime import date, datetime, timezone
-
 from app.schemas import AnswerWithCitations
+from app.services.recency import display_date, today_utc
 
 # Single, reviewable location for every prompt template this service uses.
 #
@@ -17,8 +16,10 @@ PROMPTS = {
         "numbered source excerpts provided below. Do not use any outside "
         "knowledge, and do not answer from anything other than these excerpts.\n"
         "\n"
-        "Today's date is {today} (UTC). Each web excerpt shows its published "
-        "date when the search provided one, or 'unknown'.\n"
+        "Today's date is {today} (UTC). Web excerpts are ordered newest first, "
+        "each starting with its publication date as [YYYY-MM-DD] or [date "
+        "unknown]; for a question about a specific period, excerpts from "
+        "outside that period have already been removed.\n"
         "\n"
         "The question was reduced to these key topics/terms during search — "
         "address EACH one that the excerpts actually contain information about "
@@ -100,8 +101,8 @@ def format_sources(chunks) -> str:
     lines = []
     for i, chunk in enumerate(chunks, start=1):
         # An uploaded document has no publish date to speak of; only web excerpts get one.
-        published = "" if chunk.url.startswith(_ATTACHMENT_URL_SCHEME) else f", published: {chunk.published_date or 'unknown'}"
-        lines.append(f"[{i}] (url: {chunk.url}, title: {chunk.title}{published})\n{chunk.text}")
+        dated = "" if chunk.url.startswith(_ATTACHMENT_URL_SCHEME) else f"[{display_date(chunk.published_date)}] "
+        lines.append(f"[{i}] {dated}Source: {chunk.title} (url: {chunk.url})\n{chunk.text}")
     return "\n\n".join(lines)
 
 
@@ -130,10 +131,6 @@ def _depth_target(chunks) -> str:
     return _WEB_DEPTH_TARGET
 
 
-def _today_utc() -> date:
-    return datetime.now(timezone.utc).date()
-
-
 def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> str:
     """The rendered answer_generation prompt — the single source of this
     prompt's construction, shared by generate_answer (Gemini-only) and
@@ -145,7 +142,7 @@ def build_prompt(question: str, chunks, keywords: list[str] | None = None) -> st
         keywords=", ".join(keywords) if keywords else "(none extracted)",
         sources=format_sources(chunks),
         depth_target=_depth_target(chunks),
-        today=_today_utc().isoformat(),
+        today=today_utc().isoformat(),
     )
 
 

@@ -24,6 +24,7 @@ from app.services import (
     llm_client,
     llm_service,
     ranking_service,
+    recency,
     search_service,
 )
 
@@ -508,7 +509,9 @@ def rank_filter_node(state: GraphState) -> dict:
     ranked = ranking_service.rank(state["raw_results"], state["keywords"])
     return {
         "ranked_results": [rr.result for rr in ranked],
-        "filtered_results": ranking_service.filter_ranked(ranked),
+        # For a time-bound question, sources outside its window never reach
+        # the model (see services/recency.py); "sources consulted" stays whole.
+        "filtered_results": recency.filter_to_window(ranking_service.filter_ranked(ranked), state["standalone_query"], recency.today_utc()),
     }
 
 
@@ -520,7 +523,8 @@ def chunk_embed_retrieve_node(state: GraphState) -> dict:
         session_id=state["session_id"],
         turn_id=state["turn_id"],
     )
-    return {"chunks": result.chunks, "retrieved_chunks": result.retrieved_chunks}
+    # Reordered here, not just in the prompt: citation [n] indexes into this list.
+    return {"chunks": result.chunks, "retrieved_chunks": recency.newest_first(result.retrieved_chunks)}
 
 
 def generate_node(state: GraphState) -> dict:

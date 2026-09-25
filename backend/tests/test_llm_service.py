@@ -21,8 +21,8 @@ def test_format_sources_numbers_chunks_with_url_and_title():
 
     formatted = format_sources(chunks)
 
-    assert "[1] (url: https://a.example, title: A, published: unknown)\nchunk one text" in formatted
-    assert "[2] (url: https://b.example, title: B, published: unknown)\nchunk two text" in formatted
+    assert "[1] [date unknown] Source: A (url: https://a.example)\nchunk one text" in formatted
+    assert "[2] [date unknown] Source: B (url: https://b.example)\nchunk two text" in formatted
 
 
 def test_generate_answer_passes_question_and_sources_into_the_prompt():
@@ -166,14 +166,14 @@ def test_depth_rule_still_forbids_padding_a_thin_answer():
 def test_each_web_excerpt_shows_its_publish_date():
     formatted = format_sources([RetrievedChunk(text="t", url="https://a.example", title="A", published_date="2026-09-24T06:00:00Z")])
 
-    assert "[1] (url: https://a.example, title: A, published: 2026-09-24T06:00:00Z)\nt" in formatted
+    assert "[1] [2026-09-24] Source: A (url: https://a.example)\nt" in formatted
 
 
 def test_an_uploaded_document_excerpt_gets_no_publish_date_label():
     formatted = format_sources([RetrievedChunk(text="t", url="attachment://report.pdf", title="report.pdf")])
 
-    assert "[1] (url: attachment://report.pdf, title: report.pdf)\nt" in formatted
-    assert "published" not in formatted
+    assert "[1] Source: report.pdf (url: attachment://report.pdf)\nt" in formatted
+    assert "date" not in formatted
 
 
 def test_the_prompt_states_todays_date(mocker):
@@ -181,7 +181,7 @@ def test_the_prompt_states_todays_date(mocker):
 
     from app.services import llm_service
 
-    mocker.patch.object(llm_service, "_today_utc", return_value=date(2026, 9, 25))
+    mocker.patch.object(llm_service, "today_utc", return_value=date(2026, 9, 25))
 
     assert "Today's date is 2026-09-25 (UTC)." in build_prompt("q", [])
 
