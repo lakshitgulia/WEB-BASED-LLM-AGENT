@@ -360,11 +360,15 @@ pytest -m live
 Makes real Tavily + Gemini calls — needs real API keys in `.env` and Redis
 running. Scores two things against a fixed set of 14 real prompts: keyword/
 topic coverage (does the generated answer actually address the terms
-extracted from the question — current real result: 80.5%, against an 85%
+extracted from the question — last recorded result: 80.5%, against an 85%
 target, see Known Limitations above for the main reason it falls short),
 and citation validity (does every cited sentence hold up against its
 source, LLM-judged — currently checked on 10/14 prompts, 99.2% of judged
-sentences supported).
+sentences supported). Both figures were recorded on 2026-09-22, before two
+later changes to the answer prompt (adaptive depth guidance, then source
+publish dates and a recency rule), so a new run's numbers are not directly
+comparable to them until the full 14-prompt eval is re-run to set a new
+baseline.
 
 ```bash
 cd backend
